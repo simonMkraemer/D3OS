@@ -77,6 +77,54 @@ pub fn create_kernel_table(frame: usize) -> usize {
     frame
 }
 
+//TODO: Vielleicht auch noch oben bewegen
+const MAIR_BITS_PER_SLOT: usize = 8;
+// Device-nGnRE: no gathering, no reordering, early write acknowledgement (UART, GIC)
+const MAIR_DEVICE_NGNRE: usize = 0x04;
+// Normal memory, inner and outer write-back cacheable (RAM)
+const MAIR_NORMAL_WRITE_BACK: usize = 0xff;
+// TCR_EL1.T0SZ (bits 5:0): 64 - 32 = 32-bit (4 GiB) address space, so the walk starts at level 1
+const T0SZ_MASK: usize = 0b111111;
+const KERNEL_T0SZ: usize = 32;
+
+/// Point the MMU at `table_address` (from `create_kernel_table`)
+/// The caller must ensure the table maps everything in use right now (code, stack, UART)
+pub unsafe fn switch_to(table_address: usize) {
+    // Each memory type goes into the slot its AttrIndx points to (0xff04)
+    let mair = (MAIR_NORMAL_WRITE_BACK << (MAIR_NORMAL_INDEX * MAIR_BITS_PER_SLOT))
+        | (MAIR_DEVICE_NGNRE << (MAIR_DEVICE_INDEX * MAIR_BITS_PER_SLOT));
+
+    // Keep everything the firmware set (granule, IPS, cache bits, TTBR1 off), only replace T0SZ
+    let tcr = (read_tcr() & !T0SZ_MASK) | KERNEL_T0SZ;
+
+    unsafe {
+        core::arch::asm!(
+            "dsb ishst",              // our table writes must reach memory before the MMU walks it
+            // MAIR, TCR and TTBR0 cannot change at the same instant. In between, the firmware's table
+            // would be read with our MAIR/TCR (or ours with the firmware's), which faults. So turn the
+            // MMU off meanwhile: everything is identity mapped, so the next instruction has the same address.
+            "mrs {sctlr}, SCTLR_EL1",
+            "bic {sctlr}, {sctlr}, #1", // SCTLR_EL1.M (bit 0) = 0: MMU off
+            "msr SCTLR_EL1, {sctlr}",
+            "isb",
+            "msr MAIR_EL1, {mair}",   // memory types, so AttrIndx 0/1 mean what our entries expect
+            "msr TCR_EL1, {tcr}",     // start the walk at level 1
+            "msr TTBR0_EL1, {table}", // our table
+            "tlbi vmalle1",           // drop translations the TLB still caches from the firmware's tables
+            "dsb ish",                // wait until the TLB invalidation is done
+            "isb",
+            "orr {sctlr}, {sctlr}, #1", // MMU on again: from here on the MMU reads our table
+            "msr SCTLR_EL1, {sctlr}",
+            "isb",                    // fetch the following instructions with the new translation
+            mair = in(reg) mair,
+            tcr = in(reg) tcr,
+            table = in(reg) table_address,
+            sctlr = out(reg) _,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
 /// what an entry means depends on its level: bit 1 is "table" on levels 0-2 but "page" on level 3
 pub enum EntryKind {
     Invalid,

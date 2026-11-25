@@ -131,7 +131,7 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     );
 
 
-    demo_translation(&boot_info, frame_allocator.alloc(1));
+
 
     //test the
     println!(" ");
@@ -145,6 +145,14 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
         println!("own L1[{}] = {:#018x}", index, table.entry(index).raw());
     }
 
+    //before with firmware
+    demo_translation(&boot_info, frame_allocator.alloc(1));
+
+    unsafe { paging::switch_to(kernel_table) };
+    println!("================================================");
+    println!("running on our own translation table at {:#018x}", kernel_table);
+    println!("================================================");
+    demo_translation(&boot_info, frame_allocator.alloc(1));
 
     loop {
         core::hint::spin_loop();
