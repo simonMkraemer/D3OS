@@ -47,4 +47,8 @@ impl BumpFrameAllocator {
 
         panic!("out of physical frames (requested {} frames)", frame_count);
     }
+
+    pub fn add_frames(&mut self, frame_count: usize) {
+        todo!()
+    }
 }

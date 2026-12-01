@@ -78,6 +78,7 @@ pub fn create_kernel_table(frame: usize) -> usize {
 }
 
 //TODO: Vielleicht auch noch oben bewegen
+// https://support.arm.com/documentation/ddi0601/2025-03/AArch64-Registers/MAIR-EL1--Memory-Attribute-Indirection-Register--EL1-
 const MAIR_BITS_PER_SLOT: usize = 8;
 // Device-nGnRE: no gathering, no reordering, early write acknowledgement (UART, GIC)
 const MAIR_DEVICE_NGNRE: usize = 0x04;
@@ -89,6 +90,11 @@ const KERNEL_T0SZ: usize = 32;
 
 /// Point the MMU at `table_address` (from `create_kernel_table`)
 /// The caller must ensure the table maps everything in use right now (code, stack, UART)
+///
+/// and the description of SCTLR_EL1.M. Compare Linux: `__cpu_setup` in arch/arm64/mm/proc.S
+/// (MAIR/TCR while the MMU is off) and `local_flush_tlb_all` in arch/arm64/include/asm/tlbflush.h.
+/// https://support.arm.com/documentation/ddi0601/2025-03/AArch64-Registers/SCTLR-EL1--System-Control-Register--EL1-
+/// https://support.arm.com/documentation/ddi0601/2025-03/AArch64-Registers/TTBR0-EL1--Translation-Table-Base-Register-0--EL1-
 pub unsafe fn switch_to(table_address: usize) {
     // Each memory type goes into the slot its AttrIndx points to (0xff04)
     let mair = (MAIR_NORMAL_WRITE_BACK << (MAIR_NORMAL_INDEX * MAIR_BITS_PER_SLOT))
@@ -144,7 +150,8 @@ impl PageTableEntry {
     /// Block entry for level 1 (1 GiB) or level 2 (2 MiB): maps `address` directly, no further table.
     /// The counterpart of `kind`: there we read bits, here we set them.
     /// AP (bits 7:6) stays 0 = EL1 read/write, EL0 no access. PXN/UXN stay 0 = executable.
-    /// https://support.arm.com/documentation/ddi0406/b/System-Level-Architecture/Virtual-Memory-System-Architecture--VMSA-/Translation-tables/Translation-table-entry-formats?lang=en
+    /// Format: Arm ARM (DDI 0487), VMSAv8-64 block descriptor (chapter D8 in newer issues, D5.3 in older ones)
+    /// https://developer.arm.com/documentation/ddi0487/latest
     pub fn block(address: usize, attr_index: usize) -> PageTableEntry {
         PageTableEntry((address & OUTPUT_ADDRESS_MASK) | DESCRIPTOR_VALID | (attr_index << ATTR_INDEX_SHIFT) | ACCESS_FLAG | (INNER_SHAREABLE << SHAREABILITY_SHIFT))
     }

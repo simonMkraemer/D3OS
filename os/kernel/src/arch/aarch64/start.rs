@@ -131,8 +131,6 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     );
 
 
-
-
     //test the
     println!(" ");
     println!("test demo block");
@@ -153,6 +151,9 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     println!("running on our own translation table at {:#018x}", kernel_table);
     println!("================================================");
     demo_translation(&boot_info, frame_allocator.alloc(1));
+
+    exception::trigger_breakpoint();
+    println!("returned from BRK exception again ");
 
     loop {
         core::hint::spin_loop();
