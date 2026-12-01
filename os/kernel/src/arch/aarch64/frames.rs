@@ -48,7 +48,26 @@ impl BumpFrameAllocator {
         panic!("out of physical frames (requested {} frames)", frame_count);
     }
 
-    pub fn add_frames(&mut self, frame_count: usize) {
-        todo!()
+    /// Append more free regions like BOOT_SERVICES once the MMU not only use the firmwares tables
+    /// the new regions go behind the existing ones
+    //TODO: needs to work with frameallocator from x86 as well
+    pub fn add_regions(&mut self, regions: &[Region]) {
+        let was_exhausted = self.current_region == self.region_count;
+        let first_new = self.region_count;
+
+        for region in regions {
+            assert_eq!(region.start % PAGE_SIZE, 0, "added region {:#x} is not frame aligned", region.start);
+            if self.region_count == MAX_MEMORY_REGIONS {
+                println!("warning: more than {} regions, ignoring the rest", MAX_MEMORY_REGIONS);
+                break;
+            }
+            self.regions[self.region_count] = *region;
+            self.region_count += 1;
+        }
+
+        // If everything was used up `next` still points behind the last old region
+        if was_exhausted && first_new < self.region_count {
+            self.next = self.regions[first_new].start;
+        }
     }
 }

@@ -146,6 +146,8 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     //before with firmware
     demo_translation(&boot_info, frame_allocator.alloc(1));
 
+    let firmware_table = paging::read_ttbr0();
+
     unsafe { paging::switch_to(kernel_table) };
     println!("================================================");
     println!("running on our own translation table at {:#018x}", kernel_table);
@@ -154,6 +156,27 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
 
     exception::trigger_breakpoint();
     println!("returned from BRK exception again ");
+
+    // The firmware's page tables live in BOOT_SERVICES_DATA. Only now that the MMU uses our
+    // table may this memory be handed out
+    let mut boot_services = [Region { start: 0, end: 0 }; MAX_MEMORY_REGIONS];
+    let boot_services_count = collect_usable_efi_regions(
+        &boot_info.efi_memory_map,
+        &[MemoryType::BOOT_SERVICES_CODE, MemoryType::BOOT_SERVICES_DATA],
+        &mut boot_services,
+    );
+    let added = &boot_services[..boot_services_count];
+    frame_allocator.add_regions(added);
+
+    let added_bytes: usize = added.iter().map(|region| region.end - region.start).sum();
+    let contains_firmware_table = added.iter().any(|region| (region.start..region.end).contains(&firmware_table));
+    println!(
+        "added {} BOOT_SERVICES regions ({} KiB), old firmware table {:#x} now free: {}",
+        boot_services_count,
+        added_bytes / 1024,
+        firmware_table,
+        contains_firmware_table
+    );
 
     loop {
         core::hint::spin_loop();
@@ -246,7 +269,7 @@ fn build_aarch64_boot_info(multiboot: &BootInformation<'_>, efi_memory_map: Memo
     }
 
     let mut usable = [Region { start: 0, end: 0 }; MAX_MEMORY_REGIONS];
-    let mut usable_count = collect_usable_efi_regions(&efi_memory_map, &mut usable);
+    let mut usable_count = collect_usable_efi_regions(&efi_memory_map, &[MemoryType::CONVENTIONAL], &mut usable);
     for reserved_region in reserved.iter().copied().take(reserved_count) {
         usable_count = subtract_reserved_regions(&mut usable, usable_count, reserved_region);
     }
@@ -279,11 +302,12 @@ fn build_aarch64_boot_info(multiboot: &BootInformation<'_>, efi_memory_map: Memo
 }
 
 
-/// Currently i only use type CONVENTIONAL
-//TODO: add more types later when its safe to use them
-fn collect_usable_efi_regions(efi_memory_map: &MemoryMapOwned, out: &mut [Region; MAX_MEMORY_REGIONS]) -> usize {
+/// Collect all regions of the given EFI memory `types`, page aligned
+/// At boot only CONVENTIONAL, BOOT_SERVICES_* after the switch to our own page table
+//TODO: ACPI_RECLAIM once the ACPI tables are read
+fn collect_usable_efi_regions(efi_memory_map: &MemoryMapOwned, types: &[MemoryType], out: &mut [Region; MAX_MEMORY_REGIONS]) -> usize {
     let mut count = 0usize;
-    for descriptor in efi_memory_map.entries().filter(|descriptor| descriptor.ty == MemoryType::CONVENTIONAL) {
+    for descriptor in efi_memory_map.entries().filter(|descriptor| types.contains(&descriptor.ty)) {
         if count == out.len() {
             println!("warning: more than {} usable memory regions, ignoring the rest", MAX_MEMORY_REGIONS);
             break;
