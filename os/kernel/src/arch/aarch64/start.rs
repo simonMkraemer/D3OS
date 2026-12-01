@@ -8,6 +8,7 @@ mod exception;
 mod framebuffer;
 mod frames;
 mod paging;
+mod mmu;
 
 use crate::framebuffer::Framebuffer;
 use crate::framebuffer::FramebufferInfo;
@@ -118,7 +119,7 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     //paging
 
     println!("SCTLR_EL1: {:#018x}", exception::read_sctlr());
-    let tcr = paging::read_tcr();
+    let tcr = mmu::read_tcr();
     println!(
         "TCR_EL1: {:#018x} (T0SZ {}, EPD0 {}, TG0 {:#04b}, T1SZ {}, EPD1 {}, IPS {:#05b})",
         tcr,
@@ -137,7 +138,7 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     let entry = paging::PageTableEntry::block(0x4000_0000, 1);
     println!("block entry {:#018x}, AttrIndx {}, AF {}", entry.raw(), entry.attr_index(), entry.access_flag());
 
-    let kernel_table = paging::create_kernel_table(frame_allocator.alloc(1));
+    let kernel_table = mmu::create_kernel_table(frame_allocator.alloc(1));
     let table = unsafe { paging::PageTable::at(kernel_table) };
     for index in 0..4 {
         println!("own L1[{}] = {:#018x}", index, table.entry(index).raw());
@@ -146,9 +147,9 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     //before with firmware
     demo_translation(&boot_info, frame_allocator.alloc(1));
 
-    let firmware_table = paging::read_ttbr0();
+    let firmware_table = mmu::read_ttbr0();
 
-    unsafe { paging::switch_to(kernel_table) };
+    unsafe { mmu::switch_to(kernel_table) };
     println!("================================================");
     println!("running on our own translation table at {:#018x}", kernel_table);
     println!("================================================");
@@ -412,7 +413,7 @@ fn report_boot_summary(boot_info: &Aarch64BootInfo) {
 /// Show where the firmware's translation tables live and how the MMU translates a few addresses
 /// with them: software walk step by step, cross-checked against the MMU itself.
 fn demo_translation(boot_info: &Aarch64BootInfo, allocated_frame: usize) {
-    let ttbr0 = paging::read_ttbr0();
+    let ttbr0 = mmu::read_ttbr0();
     let table_memory_type = boot_info
         .efi_memory_map
         .entries()
@@ -434,7 +435,7 @@ fn demo_translation(boot_info: &Aarch64BootInfo, allocated_frame: usize) {
         println!("translate {} {:#x}:", name, virtual_address);
         paging::print_walk(virtual_address);
         let walked = paging::translate(virtual_address);
-        println!("  software walk {:x?}, MMU {:x?}", walked, paging::translate_with_mmu(virtual_address));
+        println!("  software walk {:x?}, MMU {:x?}", walked, mmu::translate_with_mmu(virtual_address));
     }
 }
 
