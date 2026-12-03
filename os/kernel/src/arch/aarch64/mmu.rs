@@ -4,7 +4,17 @@
 // specific to our kernel and to QEMU virt memory types in MAIR, the address space size in TCR,
 // the regions we map and the switch away from the firmware's tables!!!
 
-use crate::paging::{ENTRIES_PER_TABLE, OUTPUT_ADDRESS_MASK, PAGE_SHIFT, PageTable, PageTableEntry, table_index};
+use crate::frames::BumpFrameAllocator;
+use crate::paging::{Access, ENTRIES_PER_TABLE, OUTPUT_ADDRESS_MASK, PAGE_SHIFT, PageTable, PageTableEntry, level_size, table_index};
+
+// Section bounds from the linker script (link/aarch64.ld) 4 KiB page boundaries
+unsafe extern "C" {
+    static ___TEXT_START__: u8;
+    static ___TEXT_END__: u8;
+    static ___RODATA_START__: u8;
+    static ___RODATA_END__: u8;
+    static ___KERNEL_DATA_END__: u8;
+}
 
 // Slots in MAIR_EL1 that AttrIndx points to
 const MAIR_DEVICE_INDEX: usize = 0;
@@ -25,26 +35,75 @@ const KERNEL_T0SZ: usize = 32;
 // TODO: Add for raspi 4 later lol
 const DEVICE_REGION: usize = 0x0000_0000;
 const RAM_REGION: usize = 0x4000_0000;
-// Our own table starts at level 1 (T0SZ 32), so every entry is a 1 GiB block
+// Our own table starts at level 1 (T0SZ 32): L1 entries cover 1 GiB, L2 2 MiB, L3 4 KiB
 const KERNEL_TABLE_LEVEL: usize = 1;
+const RAM_TABLE_LEVEL: usize = 2;
+const KERNEL_PAGES_LEVEL: usize = 3;
 
-/// Build our own level-1 table in `frame` (a fresh frame from the frame allocator):
-/// entry 0 = devices, entry 1 = RAM, both identity mapped 1 GiB blocks, everything else invalid
-/// Returns the table address, later written to TTBR0_EL1 so the mmu sees it
-pub fn create_kernel_table(frame: usize) -> usize {
-    let table = unsafe { PageTable::at_mut(frame) };
+/// Build our own translation tables, identity mapped:
+///
+/// L1[0] devices   1 GiB block, read/write, never executable
+/// L1[1] RAM    -> L2[0]      -> L3: 512 pages for the first 2 MiB (the kernel image), rights per section
+///                 L2[1..512] 2 MiB blocks, read/write, never executable
+///
+/// Returns the L1 address, later written to TTBR0_EL1 so the mmu sees it
+pub fn create_kernel_table(frame_allocator: &mut BumpFrameAllocator) -> usize {
+    let kernel_end = core::ptr::addr_of!(___KERNEL_DATA_END__) as usize;
+    assert!(
+        kernel_end <= RAM_REGION + level_size(RAM_TABLE_LEVEL),
+        "kernel image ends at {:#x}, but only the first 2 MiB of RAM get pages",
+        kernel_end
+    );
 
+    let (l1_address, l1) = new_table(frame_allocator);
+    let (l2_address, l2) = new_table(frame_allocator);
+    let (l3_address, l3) = new_table(frame_allocator);
+
+    l1.set_entry(
+        table_index(DEVICE_REGION, KERNEL_TABLE_LEVEL),
+        PageTableEntry::block(DEVICE_REGION, MAIR_DEVICE_INDEX, Access::ReadWrite),
+    );
+    l1.set_entry(table_index(RAM_REGION, KERNEL_TABLE_LEVEL), PageTableEntry::table(l2_address));
+
+    // L2[0]: the first 2 MiB of RAM go through L3, so each 4 KiB page can get its own rights
+    l2.set_entry(0, PageTableEntry::table(l3_address));
+    for index in 1..ENTRIES_PER_TABLE {
+        let address = RAM_REGION + index * level_size(RAM_TABLE_LEVEL);
+        l2.set_entry(index, PageTableEntry::block(address, MAIR_NORMAL_INDEX, Access::ReadWrite));
+    }
+
+    for index in 0..ENTRIES_PER_TABLE {
+        let address = RAM_REGION + index * level_size(KERNEL_PAGES_LEVEL);
+        l3.set_entry(index, PageTableEntry::page(address, MAIR_NORMAL_INDEX, kernel_access(address)));
+    }
+
+    l1_address
+}
+
+/// Rights for the kernel page at `address`, decided by the section it lies in
+fn kernel_access(address: usize) -> Access {
+    let text = core::ptr::addr_of!(___TEXT_START__) as usize..core::ptr::addr_of!(___TEXT_END__) as usize;
+    let rodata = core::ptr::addr_of!(___RODATA_START__) as usize..core::ptr::addr_of!(___RODATA_END__) as usize;
+
+    // Everything outside .text and .rodata (.boot header, .bss with the stack, .data, page tables
+    // and free frames behind the kernel) is data
+    if text.contains(&address) {
+        Access::ReadExecute
+    } else if rodata.contains(&address) {
+        Access::ReadOnly
+    } else {
+        Access::ReadWrite
+    }
+}
+
+/// A fresh frame with all 512 entries invalid
+fn new_table(frame_allocator: &mut BumpFrameAllocator) -> (usize, &'static mut PageTable) {
+    let address = frame_allocator.alloc(1);
+    let table = unsafe { PageTable::at_mut(address) };
     for index in 0..ENTRIES_PER_TABLE {
         table.set_entry(index, PageTableEntry::INVALID);
     }
-
-    let device_index = table_index(DEVICE_REGION, KERNEL_TABLE_LEVEL);
-    let ram_index = table_index(RAM_REGION, KERNEL_TABLE_LEVEL);
-
-    table.set_entry(device_index, PageTableEntry::block(DEVICE_REGION, MAIR_DEVICE_INDEX));
-    table.set_entry(ram_index, PageTableEntry::block(RAM_REGION, MAIR_NORMAL_INDEX));
-
-    frame
+    (address, table)
 }
 
 /// Point the MMU at `table_address` (from `create_kernel_table`)

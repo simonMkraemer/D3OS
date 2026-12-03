@@ -15,13 +15,29 @@ const BITS_PER_LEVEL: usize = 9;
 const LAST_LEVEL: usize = 3;
 const ATTR_INDEX_SHIFT: usize = 2;
 const ACCESS_FLAG: usize = 1 << 10;
-// SH (bits 9:8): which cores keep this memory coherent. 0b11 = Inner Shareable (all cores).
-// Only matters for Normal memory, Device memory ignores it.
+// SH (bits 9:8) which cores keep this memory coherent. 0b11 = Inner Shareable (all cores)
+// Only matters for Normal memory, Device memory ignores it
 const SHAREABILITY_SHIFT: usize = 8;
 const INNER_SHAREABLE: usize = 0b11;
-// Execute never: 1 = EL1 (privileged) / EL0 (unprivileged) must not execute from here
+// Execute never 1 = EL1 (privileged) / EL0 (unprivileged) must not execute from here
 const PRIVILEGED_EXECUTE_NEVER: usize = 1 << 53;
 const UNPRIVILEGED_EXECUTE_NEVER: usize = 1 << 54;
+// AP (bits 7:6) 0b00 = EL1 read/write, 0b10 = EL1 read-only. EL0 has no access in both cases
+const ACCESS_PERMISSION_SHIFT: usize = 6;
+const AP_EL1_READ_WRITE: usize = 0b00;
+const AP_EL1_READ_ONLY: usize = 0b10;
+
+/// What the kernel may do with a block or page
+/// A writable page is never executable
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// code (.text)
+    ReadExecute,
+    /// constants (.rodata)
+    ReadOnly,
+    /// data, stack, page tables, devices
+    ReadWrite,
+}
 
 /// One translation table: 512 entries of 8 bytes, exactly one 4 KiB frame
 #[repr(C, align(4096))]
@@ -68,13 +84,23 @@ impl PageTableEntry {
     /// Valid bit 0: every access through this entry raises a translation fault
     pub const INVALID: PageTableEntry = PageTableEntry(0);
 
-    /// Block entry for level 1 (1 GiB) or level 2 (2 MiB): maps `address` directly, no further table.
-    /// The counterpart of `kind`: there we read bits, here we set them.
-    /// AP (bits 7:6) stays 0 = EL1 read/write, EL0 no access. PXN/UXN stay 0 = executable.
+    /// Table entry for level 0-2: the next level of the walk is the table at `address`
+    /// Format: Arm ARM (DDI 0487), VMSAv8-64 table descriptor
+    pub fn table(address: usize) -> PageTableEntry {
+        PageTableEntry((address & OUTPUT_ADDRESS_MASK) | DESCRIPTOR_VALID | DESCRIPTOR_TABLE_OR_PAGE)
+    }
+
+    /// Block entry for level 1 (1 GiB) or level 2 (2 MiB) and maps `address` directly, no further table
+    /// The counterpart of `kind` there we read bits, here we set them.
     /// Format: Arm ARM (DDI 0487), VMSAv8-64 block descriptor (chapter D8 in newer issues, D5.3 in older ones)
     /// https://developer.arm.com/documentation/ddi0487/latest
-    pub fn block(address: usize, attr_index: usize) -> PageTableEntry {
-        PageTableEntry((address & OUTPUT_ADDRESS_MASK) | DESCRIPTOR_VALID | (attr_index << ATTR_INDEX_SHIFT) | ACCESS_FLAG | (INNER_SHAREABLE << SHAREABILITY_SHIFT))
+    pub fn block(address: usize, attr_index: usize, access: Access) -> PageTableEntry {
+        PageTableEntry(leaf_bits(address, attr_index, access))
+    }
+
+    /// Page entry for level 3 (4 KiB). Same bits as a block, but bit 1 must be 1 here
+    pub fn page(address: usize, attr_index: usize, access: Access) -> PageTableEntry {
+        PageTableEntry(leaf_bits(address, attr_index, access) | DESCRIPTOR_TABLE_OR_PAGE)
     }
 
     pub fn raw(&self) -> usize {
@@ -116,6 +142,36 @@ impl PageTableEntry {
     pub fn unprivileged_execute_never(&self) -> bool {
         self.0 & UNPRIVILEGED_EXECUTE_NEVER != 0
     }
+
+    /// AP (bits 7:6), see `AP_EL1_READ_WRITE` / `AP_EL1_READ_ONLY`
+    pub fn access_permissions(&self) -> usize {
+        (self.0 >> ACCESS_PERMISSION_SHIFT) & 0b11
+    }
+}
+
+/// Everything a block and a page share: address, memory type, access flag, shareability, permissions
+fn leaf_bits(address: usize, attr_index: usize, access: Access) -> usize {
+    (address & OUTPUT_ADDRESS_MASK)
+        | DESCRIPTOR_VALID
+        | (attr_index << ATTR_INDEX_SHIFT)
+        | ACCESS_FLAG
+        | (INNER_SHAREABLE << SHAREABILITY_SHIFT)
+        | permission_bits(access)
+}
+
+/// AP, PXN and UXN for `access`
+fn permission_bits(access: Access) -> usize {
+    match access {
+        // AP 0b10: EL1 may only read. PXN stays 0: the kernel may execute. UXN 1: a process may not.
+        Access::ReadExecute => (AP_EL1_READ_ONLY << ACCESS_PERMISSION_SHIFT) | UNPRIVILEGED_EXECUTE_NEVER,
+        Access::ReadOnly => (AP_EL1_READ_ONLY << ACCESS_PERMISSION_SHIFT) | UNPRIVILEGED_EXECUTE_NEVER | PRIVILEGED_EXECUTE_NEVER,
+        Access::ReadWrite => (AP_EL1_READ_WRITE << ACCESS_PERMISSION_SHIFT) | UNPRIVILEGED_EXECUTE_NEVER | PRIVILEGED_EXECUTE_NEVER,
+    }
+}
+
+/// Bytes one entry of `level` covers: L1 1 GiB, L2 2 MiB, L3 4 KiB
+pub(crate) fn level_size(level: usize) -> usize {
+    1 << level_shift(level)
 }
 
 /// level the walk starts at: every level resolves 9 address bits above the 12-bit page offset
@@ -192,13 +248,14 @@ pub fn print_walk(virtual_address: usize) {
             EntryKind::Page(address) => ("page", address),
         };
         println!(
-            "  -> {} KiB {} at {:#x} + offset {:#x} (AttrIndx {}, AF {}, PXN {}, UXN {})",
-            (1usize << level_shift(level)) / 1024,
+            "  -> {} KiB {} at {:#x} + offset {:#x} (AttrIndx {}, AF {}, AP {:#04b}, PXN {}, UXN {})",
+            level_size(level) / 1024,
             kind,
             address,
             offset_in_level(virtual_address, level),
             entry.attr_index(),
             entry.access_flag(),
+            entry.access_permissions(),
             entry.privileged_execute_never(),
             entry.unprivileged_execute_never()
         );

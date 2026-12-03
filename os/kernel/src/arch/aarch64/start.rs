@@ -27,6 +27,7 @@ core::arch::global_asm!(include_str!("boot.S"), options(raw));
 unsafe extern "C" {
     static ___KERNEL_DATA_START__: u8;
     static ___KERNEL_DATA_END__: u8;
+    static ___TEXT_START__: u8;
 }
 
 #[derive(Clone, Copy)]
@@ -135,10 +136,10 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     //test the
     println!(" ");
     println!("test demo block");
-    let entry = paging::PageTableEntry::block(0x4000_0000, 1);
+    let entry = paging::PageTableEntry::block(0x4000_0000, 1, paging::Access::ReadWrite);
     println!("block entry {:#018x}, AttrIndx {}, AF {}", entry.raw(), entry.attr_index(), entry.access_flag());
 
-    let kernel_table = mmu::create_kernel_table(frame_allocator.alloc(1));
+    let kernel_table = mmu::create_kernel_table(&mut frame_allocator);
     let table = unsafe { paging::PageTable::at(kernel_table) };
     for index in 0..4 {
         println!("own L1[{}] = {:#018x}", index, table.entry(index).raw());
@@ -178,6 +179,15 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
         firmware_table,
         contains_firmware_table
     );
+    // =========== RESULTS IN PANIC!!!!! ===========
+    // Page permissions: .text is read-only now, so this write must end in a Data Abort with
+    // DFSC 0b001111 (permission fault, level 3), ESR 0x9600004f
+    //
+    // let code = core::ptr::addr_of!(___TEXT_START__) as usize;
+    // println!("writing to kernel code at {:#x}, expecting a permission fault", code);
+    // unsafe { core::ptr::write_volatile(code as *mut u32, 0) };
+    // println!("ERROR: kernel code is writable");
+    // =========== RESULTS IN PANIC!!!!! ===========
 
     loop {
         core::hint::spin_loop();
