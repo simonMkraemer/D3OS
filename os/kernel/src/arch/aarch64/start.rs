@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 // serial first
 #[macro_use]
 mod serial;
@@ -9,6 +11,7 @@ mod framebuffer;
 mod frames;
 mod paging;
 mod mmu;
+mod heap;
 
 use crate::framebuffer::Framebuffer;
 use crate::framebuffer::FramebufferInfo;
@@ -179,6 +182,11 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
         firmware_table,
         contains_firmware_table
     );
+
+    let (heap_start, heap_size) = heap::init(&mut frame_allocator);
+    println!("heap at {:#x}, {} KiB", heap_start, heap_size / 1024);
+    test_heap();
+
     // =========== RESULTS IN PANIC!!!!! ===========
     // Page permissions: .text is read-only now, so this write must end in a Data Abort with
     // DFSC 0b001111 (permission fault, level 3), ESR 0x9600004f
@@ -450,6 +458,26 @@ fn demo_translation(boot_info: &Aarch64BootInfo, allocated_frame: usize) {
 }
 
 /// Allocate a few frames, check they are aligned and back to back, and that the memory is usable.
+/// Heap test: Vec, String and Box only work if the global allocator has memory
+fn test_heap() {
+    use alloc::boxed::Box;
+    use alloc::format;
+    use alloc::vec::Vec;
+
+    let mut numbers = Vec::new();
+    for number in 1..=100 {
+        numbers.push(number);
+    }
+    let sum: usize = numbers.iter().sum();
+    println!("heap test: Vec with {} numbers at {:#x}, sum {} (expected 5050)", numbers.len(), numbers.as_ptr() as usize, sum);
+
+    let text = format!("formatted on the heap: {:#x}", 0xd3_05);
+    println!("heap test: String {:?} at {:#x}", text, text.as_ptr() as usize);
+
+    let boxed = Box::new(42u64);
+    println!("heap test: Box {} at {:#x}", boxed, &*boxed as *const u64 as usize);
+}
+
 fn test_frame_allocator(frame_allocator: &mut frames::BumpFrameAllocator) {
     let first = frame_allocator.alloc(1);
     let second = frame_allocator.alloc(2);
