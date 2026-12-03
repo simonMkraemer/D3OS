@@ -24,11 +24,38 @@ SECTIONS {
         KEEP(*(.multiboot2_header))
     } :text
 
+    /*
+     * Page permissions (mmu.rs) are set per 4 KiB page, so code, constants and writable data
+     * must never share a page: every section below starts and ends on a page boundary.
+     */
+
+    /* Code: read-only and executable */
     .text ALIGN (4K) :
     {
+        ___TEXT_START__ = .;
         *(.text*)
+        . = ALIGN(4K);
+        ___TEXT_END__ = .;
     } :text
 
+    /* Constants, string literals and unwind tables: read-only, not executable */
+    .rodata ALIGN (4K) :
+    {
+        ___RODATA_START__ = .;
+        *(.rodata*)
+    } :text
+
+    .eh_frame_hdr : {
+        *(.eh_frame_hdr)
+    } :text
+    .eh_frame : {
+        *(.eh_frame)
+    } :text
+
+    . = ALIGN(4K);
+    ___RODATA_END__ = .;
+
+    /* Writable data, including the boot stack in .bss: not executable */
    .bss ALIGN (4K) :
     {
       ___BSS_START__ = .;
