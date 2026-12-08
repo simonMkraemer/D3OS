@@ -12,6 +12,7 @@ mod frames;
 mod paging;
 mod mmu;
 mod heap;
+mod acpi_tables;
 
 use crate::framebuffer::Framebuffer;
 use crate::framebuffer::FramebufferInfo;
@@ -186,6 +187,17 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
     let (heap_start, heap_size) = heap::init(&mut frame_allocator);
     println!("heap at {:#x}, {} KiB", heap_start, heap_size / 1024);
     test_heap();
+
+    // ACPI: the RSDP comes from the multiboot2 tag, the acpi crate reads everything behind it
+    match boot_info.acpi_rsdp {
+        Some(rsdp) => {
+            println!("ACPI RSDP at {:#x}", rsdp);
+            let tables = acpi_tables::init(rsdp);
+            acpi_tables::print_tables(&tables);
+            acpi_tables::print_gic(&tables);
+        }
+        None => println!("no ACPI RSDP from the bootloader"),
+    }
 
     // =========== RESULTS IN PANIC!!!!! ===========
     // Page permissions: .text is read-only now, so this write must end in a Data Abort with

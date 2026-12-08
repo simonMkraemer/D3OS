@@ -78,7 +78,7 @@ command = "qemu-system-aarch64"
 dependencies = [ "image-arm", "hdd", "aavmf-vars" ]
 env = { KERNEL_ARCH = "aarch64" }
 args = [
-    "-machine", "virt",
+    "-machine", "virt,gic-version=3",
     "-cpu", "cortex-a57",
     "-m", "512M",
     "-serial", "stdio",
@@ -96,7 +96,7 @@ command = "qemu-system-aarch64"
 dependencies = [ "debug-arm-signal-vscode" ]
 env = { KERNEL_ARCH = "aarch64" }
 args = [
-    "-machine", "virt",
+    "-machine", "virt,gic-version=3",
     "-cpu", "cortex-a57",
     "-m", "512M",
     "-serial", "stdio",
