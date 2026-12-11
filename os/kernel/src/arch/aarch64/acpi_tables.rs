@@ -42,6 +42,23 @@ pub fn print_tables(tables: &AcpiTables<IdentityMappedHandler>) {
 
 
 // debug
+/// Base address of the GIC distributor (MADT GICD entry, exactly one per system).
+/// Panics on anything but GICv3, the only version D3OS supports (GICv2: ausblick)
+pub fn gic_distributor_address(tables: &AcpiTables<IdentityMappedHandler>) -> usize {
+    let madt = tables.find_table::<Madt>().expect("no MADT in the ACPI tables");
+    let (address, version) = madt
+        .get()
+        .entries()
+        .find_map(|entry| match entry {
+            MadtEntry::Gicd(gicd) => Some((gicd.physical_base_address as usize, gicd.gic_version)),
+            _ => None,
+        })
+        .expect("no GIC distributor in the MADT");
+
+    assert!(version == 3, "GIC version {} found, D3OS only supports GICv3", version);
+    address
+}
+
 /// GIC addresses from the MADT (signature APIC also describes the GIC on ARM)
 pub fn print_gic(tables: &AcpiTables<IdentityMappedHandler>) {
     let madt = tables.find_table::<Madt>().expect("no MADT in the ACPI tables");

@@ -13,6 +13,7 @@ mod paging;
 mod mmu;
 mod heap;
 mod acpi_tables;
+mod gic;
 
 use crate::framebuffer::Framebuffer;
 use crate::framebuffer::FramebufferInfo;
@@ -195,6 +196,14 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
             let tables = acpi_tables::init(rsdp);
             acpi_tables::print_tables(&tables);
             acpi_tables::print_gic(&tables);
+
+            let distributor = gic::Distributor::new(acpi_tables::gic_distributor_address(&tables));
+            println!("GICD_CTLR at start: {:#x}, {} INTIDs", distributor.ctlr(), distributor.interrupt_count());
+            distributor.disable();
+            println!("GICD_CTLR after disable: {:#x}", distributor.ctlr());
+            distributor.configure_spis();
+            distributor.enable();
+            println!("GICD_CTLR after enable: {:#x}", distributor.ctlr());
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }
