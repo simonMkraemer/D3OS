@@ -210,6 +210,10 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
             redistributor.wake();
             println!("GICR_WAKER after wake: {:#x}", redistributor.waker());
             redistributor.configure_sgis_ppis();
+
+            println!("ICC_SRE_EL1 at start: {:#x}", gic::read_sre());
+            gic::init_cpu_interface();
+            println!("ICC_PMR_EL1: {:#x}, ICC_IGRPEN1_EL1: {:#x}", gic::read_pmr(), gic::read_igrpen1());
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }

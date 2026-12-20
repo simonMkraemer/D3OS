@@ -239,3 +239,51 @@ fn current_core_affinity() -> u32 {
     let aff3 = (mpidr >> 32) & 0xFF;
     ((aff3 << 24) | aff0_to_aff2) as u32
 }
+
+// ============================================================================================
+// CPU interface (ICC_*): one per core, system registers instead of MMIO, so no base address
+// ============================================================================================
+
+// ICC_SRE_EL1.SRE (bit 0): reach the CPU interface through system registers
+const ICC_SRE_ENABLE: u64 = 1 << 0;
+
+// ICC_PMR_EL1: only interrupts with a priority value below this pass, so 0xFF lets DEFAULT_PRIORITY through
+const PRIORITY_MASK_ALLOW_ALL: u64 = 0xFF;
+
+// ICC_IGRPEN1_EL1.Enable (bit 0): deliver Group 1 interrupts to this core
+const ICC_IGRPEN1_ENABLE: u64 = 1 << 0;
+
+/// Last station before the core: let Group 1 interrupts of every priority through.
+/// Nothing fires yet, every interrupt is still off and DAIF masks IRQs. Same as Linux gic_cpu_sys_reg_init
+pub fn init_cpu_interface() {
+    // The other ICC_* registers may only be used once SRE is set, hence the isb
+    unsafe { core::arch::asm!("msr icc_sre_el1, {}", "isb", in(reg) read_sre() | ICC_SRE_ENABLE, options(nostack, preserves_flags)) };
+    assert!(read_sre() & ICC_SRE_ENABLE != 0, "GIC CPU interface has no system register access");
+
+    // Priority filter wide open. QEMU keeps only the upper 5 bits, so it reads back as 0xF8
+    unsafe { core::arch::asm!("msr icc_pmr_el1, {}", in(reg) PRIORITY_MASK_ALLOW_ALL, options(nostack, preserves_flags)) };
+
+    // Binary Point 0: we do not nest interrupts, so the whole priority decides
+    unsafe { core::arch::asm!("msr icc_bpr1_el1, {}", in(reg) 0u64, options(nostack, preserves_flags)) };
+
+    // Open the door last: first the filter, then Group 1. isb so it holds before the next instruction
+    unsafe { core::arch::asm!("msr icc_igrpen1_el1, {}", "isb", in(reg) ICC_IGRPEN1_ENABLE, options(nostack, preserves_flags)) };
+}
+
+pub fn read_sre() -> u64 {
+    let value: u64;
+    unsafe { core::arch::asm!("mrs {}, icc_sre_el1", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+pub fn read_pmr() -> u64 {
+    let value: u64;
+    unsafe { core::arch::asm!("mrs {}, icc_pmr_el1", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+pub fn read_igrpen1() -> u64 {
+    let value: u64;
+    unsafe { core::arch::asm!("mrs {}, icc_igrpen1_el1", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
