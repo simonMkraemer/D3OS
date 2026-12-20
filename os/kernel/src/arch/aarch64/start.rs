@@ -197,23 +197,12 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
             acpi_tables::print_tables(&tables);
             acpi_tables::print_gic(&tables);
 
-            let distributor = gic::Distributor::new(acpi_tables::gic_distributor_address(&tables));
-            println!("GICD_CTLR at start: {:#x}, {} INTIDs", distributor.ctlr(), distributor.interrupt_count());
-            distributor.disable();
-            println!("GICD_CTLR after disable: {:#x}", distributor.ctlr());
-            distributor.configure_spis();
-            distributor.enable();
-            println!("GICD_CTLR after enable: {:#x}", distributor.ctlr());
-
-            let redistributor = gic::Redistributor::find_for_current_core(acpi_tables::gic_redistributor_region(&tables));
-            println!("GICR at {:#x}, GICR_WAKER at start: {:#x}", redistributor.base(), redistributor.waker());
-            redistributor.wake();
-            println!("GICR_WAKER after wake: {:#x}", redistributor.waker());
-            redistributor.configure_sgis_ppis();
-
-            println!("ICC_SRE_EL1 at start: {:#x}", gic::read_sre());
-            gic::init_cpu_interface();
-            println!("ICC_PMR_EL1: {:#x}, ICC_IGRPEN1_EL1: {:#x}", gic::read_pmr(), gic::read_igrpen1());
+            let gic = gic::Gic::init(
+                acpi_tables::gic_distributor_address(&tables),
+                acpi_tables::gic_redistributor_region(&tables),
+            );
+            println!("GICv3 ready:");
+            gic.print_state();
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }
