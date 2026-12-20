@@ -5,7 +5,8 @@
 // DO NOT NAME THIS apci.rs, or it will clash with crate!
 
 use acpi::madt::{Madt, MadtEntry};
-use acpi::{AcpiTables, PhysicalMapping};
+use acpi::sdt::{SdtHeader, Signature};
+use acpi::{AcpiTable, AcpiTables, PhysicalMapping};
 use core::ptr::NonNull;
 
 /// The acpi crate asks us to make physical memory readable before it reads a table
@@ -69,6 +70,38 @@ pub fn gic_redistributor_region(tables: &AcpiTables<IdentityMappedHandler>) -> u
             _ => None,
         })
         .expect("no GIC redistributor region in the MADT")
+}
+
+/// Layout from the ACPI specification (GTDT), only the fields up to the EL2 timer
+#[repr(C, packed)]
+pub struct Gtdt {
+    header: SdtHeader,
+    cnt_control_base: u64,
+    _reserved: u32,
+    secure_el1_timer_gsiv: u32,
+    secure_el1_timer_flags: u32,
+    non_secure_el1_timer_gsiv: u32,
+    non_secure_el1_timer_flags: u32,
+    virtual_el1_timer_gsiv: u32,
+    virtual_el1_timer_flags: u32,
+    el2_timer_gsiv: u32,
+    el2_timer_flags: u32,
+}
+
+unsafe impl AcpiTable for Gtdt {
+    const SIGNATURE: Signature = Signature::GTDT;
+
+    fn header(&self) -> &SdtHeader {
+        &self.header
+    }
+}
+
+/// INTID (GSIV) and flags of the timer D3OS uses: the "non-secure EL1" timer is the EL1 physical
+/// timer (CNTP_*). Flags bit 0: 0 = level-, 1 = edge-triggered
+pub fn timer_interrupt(tables: &AcpiTables<IdentityMappedHandler>) -> (u32, u32) {
+    let gtdt = tables.find_table::<Gtdt>().expect("no GTDT in the ACPI tables");
+    let gtdt = gtdt.get();
+    ({ gtdt.non_secure_el1_timer_gsiv }, { gtdt.non_secure_el1_timer_flags })
 }
 
 /// GIC addresses from the MADT (signature APIC also describes the GIC on ARM)

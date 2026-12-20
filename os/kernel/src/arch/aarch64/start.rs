@@ -14,6 +14,7 @@ mod mmu;
 mod heap;
 mod acpi_tables;
 mod gic;
+mod timer;
 
 use crate::framebuffer::Framebuffer;
 use crate::framebuffer::FramebufferInfo;
@@ -203,6 +204,17 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
             );
             println!("GICv3 ready:");
             gic.print_state();
+
+            // Timer on its own first, without interrupt: set it and poll until it is expired
+            let (timer_intid, timer_flags) = acpi_tables::timer_interrupt(&tables);
+            println!("Generic Timer: {} Hz, INTID {} (GTDT flags {:#x})", timer::frequency(), timer_intid, timer_flags);
+            let ticks = timer::frequency() / 100; // 10 ms
+            let start = timer::counter();
+            timer::set_timeout(ticks);
+            while !timer::is_expired() {
+                core::hint::spin_loop();
+            }
+            println!("timer expired after {} ticks, expected about {}", timer::counter() - start, ticks);
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }

@@ -176,6 +176,7 @@ pub fn trigger_breakpoint() {
     unsafe { core::arch::asm!("brk #0", clobber_abi("C")) };
 }
 
+#[warn(dead_code)] //annoys me; only used when trigger in start.rs
 pub fn trigger_data_abort() {
     let addr = 0xFFFF_0000_0000_0000 as *const u64;
     unsafe {
