@@ -59,6 +59,18 @@ pub fn gic_distributor_address(tables: &AcpiTables<IdentityMappedHandler>) -> us
     address
 }
 
+/// Start of the region that holds the redistributors of all cores (MADT GICR entry)
+pub fn gic_redistributor_region(tables: &AcpiTables<IdentityMappedHandler>) -> usize {
+    let madt = tables.find_table::<Madt>().expect("no MADT in the ACPI tables");
+    madt.get()
+        .entries()
+        .find_map(|entry| match entry {
+            MadtEntry::GicRedistributor(gicr) => Some(gicr.discovery_range_base_address as usize),
+            _ => None,
+        })
+        .expect("no GIC redistributor region in the MADT")
+}
+
 /// GIC addresses from the MADT (signature APIC also describes the GIC on ARM)
 pub fn print_gic(tables: &AcpiTables<IdentityMappedHandler>) {
     let madt = tables.find_table::<Madt>().expect("no MADT in the ACPI tables");

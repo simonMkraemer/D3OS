@@ -1,7 +1,8 @@
 // GICv3 interrupt controller
 //   shared       register rows and MMIO access used by distributor and redistributor
 //   distributor  one per system, SPIs (INTID 32 and up)
-//   (follow)     redistributor per core (SGIs/PPIs), CPU interface via ICC_* system registers
+//   redistributor one per core SGIs/PPIs (INTID 0-31, e.g. the timer)
+//   (follows)    CPU interface via ICC_* system registers
 //
 // Addresses come from the MADT (acpi_tables.rs), on QEMU virt GICD 0x0800_0000, GICR 0x080A_0000
 // They lie in the device block L1[0] of mmu.rs, so nothing has to be mapped here
@@ -30,9 +31,13 @@ fn register_offset(row: usize, intid: usize, intids_per_register: usize) -> usiz
 }
 
 // Registers are hardware, not memory: volatile so the compiler neither drops,
-// merges nor reorders the accesses. All registers used here are 32 bit.
+// merges nor reorders the accesses. All registers used here are 32 bit, except GICR_TYPER.
 fn read_register(base: usize, offset: usize) -> u32 {
     unsafe { read_volatile((base + offset) as *const u32) }
+}
+
+fn read_register64(base: usize, offset: usize) -> u64 {
+    unsafe { read_volatile((base + offset) as *const u64) }
 }
 
 fn write_register(base: usize, offset: usize, value: u32) {
@@ -78,9 +83,6 @@ impl Distributor {
         read_register(self.base, offset)
     }
 
-    fn write(&self, offset: usize, value: u32) {
-        write_register(self.base, offset, value)
-    }
 
     pub fn ctlr(&self) -> u32 {
         self.read(GICD_CTLR)
@@ -93,7 +95,7 @@ impl Distributor {
 
     /// Switch the distributor off (no group enabled) before configuring the SPIs
     pub fn disable(&self) {
-        self.write(GICD_CTLR, 0);
+        write_register(self.base, GICD_CTLR, 0);
         self.wait_for_rwp();
     }
 
@@ -104,14 +106,14 @@ impl Distributor {
 
         for intid in (FIRST_SPI..count).step_by(INTIDS_PER_BIT_REGISTER) {
             // 1 bit = "switch off" -> all 32 SPIs of this block off
-            self.write(register_offset(GICD_ICENABLER, intid, INTIDS_PER_BIT_REGISTER), u32::MAX);
+            write_register(self.base, register_offset(GICD_ICENABLER, intid, INTIDS_PER_BIT_REGISTER), u32::MAX);
             // 1 bit = Group 1 -> all 32 arrive as IRQ
-            self.write(register_offset(GICD_IGROUPR, intid, INTIDS_PER_BIT_REGISTER), u32::MAX);
+            write_register(self.base, register_offset(GICD_IGROUPR, intid, INTIDS_PER_BIT_REGISTER), u32::MAX);
         }
 
         for intid in (FIRST_SPI..count).step_by(INTIDS_PER_BYTE_REGISTER) {
             // one byte per INTID -> DEFAULT_PRIORITY for all four SPIs of this register
-            self.write(register_offset(GICD_IPRIORITYR, intid, INTIDS_PER_BYTE_REGISTER), u32::from_ne_bytes([DEFAULT_PRIORITY; 4]));
+            write_register(self.base, register_offset(GICD_IPRIORITYR, intid, INTIDS_PER_BYTE_REGISTER), u32::from_ne_bytes([DEFAULT_PRIORITY; 4]));
         }
 
         // Disabling through GICD_ICENABLER is tracked by RWP as well
@@ -120,7 +122,7 @@ impl Distributor {
 
     /// Switch the distributor on again: affinity routing + Group 1
     pub fn enable(&self) {
-        self.write(GICD_CTLR, GICD_CTLR_ARE | GICD_CTLR_ENABLE_GRP1);
+        write_register(self.base, GICD_CTLR, GICD_CTLR_ARE | GICD_CTLR_ENABLE_GRP1);
         self.wait_for_rwp();
     }
 
@@ -130,4 +132,110 @@ impl Distributor {
             core::hint::spin_loop();
         }
     }
+}
+
+// ============================================================================================
+// Redistributor (GICR): one per core, SGIs (0-15) and PPIs (16-31, e.g. the timer) of that core
+// ============================================================================================
+
+// Every redistributor has two 64 KiB frames: RD_base (control) and SGI_base (SGI/PPI rows)
+// GICv3 without virtual LPIs: 2 frames = 0x2_0000 per core (GICv4 would have 4)
+const GICR_SGI_FRAME_OFFSET: usize = 0x1_0000;
+const GICR_STRIDE: usize = 0x2_0000;
+
+// RD_base frame
+const GICR_CTLR: usize = 0x0000;
+const GICR_TYPER: usize = 0x0008;
+const GICR_WAKER: usize = 0x0014;
+
+// SGI_base frame: same rows as the distributor, but one register covers all 32 SGIs/PPIs
+const GICR_IGROUPR0: usize = 0x0080;
+const GICR_ICENABLER0: usize = 0x0180;
+const GICR_IPRIORITYR: usize = 0x0400;
+
+// GICR_CTLR.RWP (bit 3): like GICD_CTLR.RWP, tracks writes to GICR_ICENABLER0
+const GICR_CTLR_RWP: u32 = 1 << 3;
+
+// GICR_TYPER: Last (bit 4) = no redistributor follows, Affinity [63:32] = core it belongs to
+const GICR_TYPER_LAST: u64 = 1 << 4;
+const GICR_TYPER_AFFINITY_SHIFT: u32 = 32;
+
+// GICR_WAKER: ProcessorSleep (bit 1) we clear, ChildrenAsleep (bit 2) the GIC clears once awake
+const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
+const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
+
+// SGIs + PPIs, all handled by the redistributor
+const SGIS_AND_PPIS: usize = 32;
+
+/// The redistributor of the core this code runs on
+pub struct Redistributor {
+    rd_base: usize,
+    sgi_base: usize,
+}
+
+impl Redistributor {
+    /// Walk the redistributor region (from the MADT) until GICR_TYPER names this core.
+    /// Same idea as Linux gic_populate_rdist
+    pub fn find_for_current_core(region_base: usize) -> Self {
+        let affinity = current_core_affinity();
+        let mut rd_base = region_base;
+
+        loop {
+            let typer = read_register64(rd_base, GICR_TYPER);
+            if (typer >> GICR_TYPER_AFFINITY_SHIFT) as u32 == affinity {
+                return Self { rd_base, sgi_base: rd_base + GICR_SGI_FRAME_OFFSET };
+            }
+            assert!(typer & GICR_TYPER_LAST == 0, "no GIC redistributor for core affinity {:#x}", affinity);
+            rd_base += GICR_STRIDE;
+        }
+    }
+
+    pub fn base(&self) -> usize {
+        self.rd_base
+    }
+
+    pub fn waker(&self) -> u32 {
+        read_register(self.rd_base, GICR_WAKER)
+    }
+
+    /// Tell the GIC this core is awake, otherwise it delivers no interrupts to it
+    /// https://support.arm.com/documentation/198123/0302/Configuring-the-Arm-GIC
+    pub fn wake(&self) {
+        let waker = self.waker();
+        write_register(self.rd_base, GICR_WAKER, waker & !GICR_WAKER_PROCESSOR_SLEEP);
+
+        while self.waker() & GICR_WAKER_CHILDREN_ASLEEP != 0 {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Defined state for the 32 SGIs/PPIs: off, Group 1, DEFAULT_PRIORITY (Linux gic_cpu_config)
+    pub fn configure_sgis_ppis(&self) {
+        write_register(self.sgi_base, GICR_ICENABLER0, u32::MAX);
+        write_register(self.sgi_base, GICR_IGROUPR0, u32::MAX);
+
+        for intid in (0..SGIS_AND_PPIS).step_by(INTIDS_PER_BYTE_REGISTER) {
+            write_register(self.sgi_base, register_offset(GICR_IPRIORITYR, intid, INTIDS_PER_BYTE_REGISTER), u32::from_ne_bytes([DEFAULT_PRIORITY; 4]))
+        }
+
+        self.wait_for_rwp();
+    }
+
+    /// RWP lives in GICR_CTLR of the RD frame
+    fn wait_for_rwp(&self) {
+        while read_register(self.rd_base, GICR_CTLR) & GICR_CTLR_RWP != 0 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Affinity of this core as GICR_TYPER stores it: Aff3.Aff2.Aff1.Aff0, 8 bits each.
+/// MPIDR_EL1 keeps Aff0-2 in bits [23:0] but Aff3 in bits [39:32], so Aff3 has to move down
+fn current_core_affinity() -> u32 {
+    let mpidr: u64;
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags)) };
+
+    let aff0_to_aff2 = mpidr & 0xFF_FFFF;
+    let aff3 = (mpidr >> 32) & 0xFF;
+    ((aff3 << 24) | aff0_to_aff2) as u32
 }

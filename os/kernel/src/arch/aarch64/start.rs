@@ -204,6 +204,12 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
             distributor.configure_spis();
             distributor.enable();
             println!("GICD_CTLR after enable: {:#x}", distributor.ctlr());
+
+            let redistributor = gic::Redistributor::find_for_current_core(acpi_tables::gic_redistributor_region(&tables));
+            println!("GICR at {:#x}, GICR_WAKER at start: {:#x}", redistributor.base(), redistributor.waker());
+            redistributor.wake();
+            println!("GICR_WAKER after wake: {:#x}", redistributor.waker());
+            redistributor.configure_sgis_ppis();
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }
