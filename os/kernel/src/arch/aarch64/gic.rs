@@ -1,5 +1,6 @@
 // GICv3 interrupt controller, top-down: what the kernel uses first, details below
-//   gic           the only public part: Gic::init runs the three building blocks in order
+//   gic           the only public part: Gic::new finds the parts, init runs them in order,
+//                 enable switches one interrupt on, acknowledge/end_of_interrupt for the IRQ handler
 //   distributor   one per system, SPIs (INTID 32 and up)
 //   redistributor one per core, SGIs/PPIs (INTID 0-31, e.g. the timer)
 //   cpu interface one per core, ICC_* system registers
@@ -22,19 +23,31 @@ pub struct Gic {
 }
 
 impl Gic {
-    pub fn init(distributor_base: usize, redistributor_region: usize) -> Self {
-        let distributor = Distributor::new(distributor_base);
-        distributor.disable();
-        distributor.configure_spis();
-        distributor.enable();
+    /// Only find the parts, write nothing: print_state then shows what the firmware left
+    pub fn new(distributor_base: usize, redistributor_region: usize) -> Self {
+        Self {
+            distributor: Distributor::new(distributor_base),
+            redistributor: Redistributor::find_for_current_core(redistributor_region),
+        }
+    }
 
-        let redistributor = Redistributor::find_for_current_core(redistributor_region);
-        redistributor.wake();
-        redistributor.configure_sgis_ppis();
+    /// Defined state for all three parts, every interrupt still off
+    pub fn init(&self) {
+        self.distributor.disable();
+        self.distributor.configure_spis();
+        self.distributor.enable();
+
+        self.redistributor.wake();
+        self.redistributor.configure_sgis_ppis();
 
         init_cpu_interface();
+    }
 
-        Self { distributor, redistributor }
+    /// Switch one interrupt on. Only SGIs/PPIs for now
+    ///TODO: an SPI (UART) would also need its target core in GICD_IROUTER
+    pub fn enable(&self, intid: u32) {
+        assert!((intid as usize) < SGIS_AND_PPIS, "enabling SPI {} is not supported yet", intid);
+        self.redistributor.enable_interrupt(intid);
     }
 
     //debug
@@ -154,6 +167,7 @@ const GICR_WAKER: usize = 0x0014;
 
 // SGI_base frame: same rows as the distributor, but one register covers all 32 SGIs/PPIs
 const GICR_IGROUPR0: usize = 0x0080;
+const GICR_ISENABLER0: usize = 0x0100;
 const GICR_ICENABLER0: usize = 0x0180;
 const GICR_ICACTIVER0: usize = 0x0380;
 const GICR_IPRIORITYR: usize = 0x0400;
@@ -214,7 +228,14 @@ impl Redistributor {
         }
     }
 
-    /// Defined state for the 32 SGIs/PPIs: off, not active, Group 1, DEFAULT_PRIORITY (Linux gic_cpu_config)
+    /// Switch one SGI/PPI on. ISENABLER0 a 1 bit switches on, a 0 bit changes nothing,
+    /// so no read-modify-write is needed (like the counterpart of ICENABLER0)
+    fn enable_interrupt(&self, intid: u32) {
+        write_register(self.sgi_base, register_offset(GICR_ISENABLER0, intid as usize, INTIDS_PER_BIT_REGISTER), 1 << (intid % 32));
+        self.wait_for_rwp();
+    }
+
+    /// Defined state for the 32 SGIs/PPIs off, not active, Group 1, DEFAULT_PRIORITY (Linux gic_cpu_config)
     fn configure_sgis_ppis(&self) {
         write_register(self.sgi_base, GICR_ICENABLER0, u32::MAX);
         write_register(self.sgi_base, GICR_ICACTIVER0, u32::MAX);
@@ -235,7 +256,7 @@ impl Redistributor {
     }
 }
 
-/// Affinity of this core as GICR_TYPER stores it: Aff3.Aff2.Aff1.Aff0, 8 bits each
+/// Affinity of this core as GICR_TYPER stores it Aff3.Aff2.Aff1.Aff0, 8 bits each
 /// MPIDR_EL1 keeps Aff0-2 in bits [23:0] but Aff3 in bits [39:32], so Aff3 has to move down
 fn current_core_affinity() -> u32 {
     let mpidr: u64;
@@ -244,6 +265,24 @@ fn current_core_affinity() -> u32 {
     let aff0_to_aff2 = mpidr & 0xFF_FFFF;
     let aff3 = (mpidr >> 32) & 0xFF;
     ((aff3 << 24) | aff0_to_aff2) as u32
+}
+
+/// INTID IAR returns when nothing (or nothing of Group 1) is pending anymore
+pub const SPURIOUS_INTID: u32 = 1023;
+
+/// Called first in the IRQ handler
+/// which interrupt is it? Reading IAR also marks it active and raises the running priority
+/// Read it exactly once per interrupt
+/// ICC_* are registers of the current core, no state needed
+pub fn acknowledge() -> u32 {
+    let intid: u64;
+    unsafe { core::arch::asm!("mrs {}, icc_iar1_el1", out(reg) intid, options(nostack, preserves_flags)) };
+    intid as u32
+}
+
+/// Called last in the IRQ handler with the INTID from acknowledge
+pub fn end_of_interrupt(intid: u32) {
+    unsafe { core::arch::asm!("msr icc_eoir1_el1, {}", "isb", in(reg) intid as u64, options(nostack, preserves_flags)) };
 }
 
 // ============================================================================================
@@ -259,7 +298,8 @@ const PRIORITY_MASK_ALLOW_ALL: u64 = 0xFF;
 // ICC_IGRPEN1_EL1.Enable (bit 0): deliver Group 1 interrupts to this core
 const ICC_IGRPEN1_ENABLE: u64 = 1 << 0;
 
-/// Last station before the core: let Group 1 interrupts of every priority through
+/// Last station before the core
+/// let Group 1 interrupts of every priority through
 /// Nothing fires yet, every interrupt is still off and DAIF masks IRQs
 /// Same as Linux gic_cpu_sys_reg_init
 fn init_cpu_interface() {

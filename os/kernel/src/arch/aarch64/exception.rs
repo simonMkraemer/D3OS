@@ -4,6 +4,8 @@
 // saves the interrupted registers into a TrapFrame on the current stack and calls
 // handle_exception with the entry index (0..16).
 
+use crate::gic;
+
 unsafe extern "C" {
     static exception_vector_table: u8;
 }
@@ -18,6 +20,9 @@ const EC_DATA_ABORT_SAME_EL: usize = 0x25;
 const EC_BRK: usize = 0x3c;
 // ELR_EL1 points at the BRK instruction itself, so returning must skip it.
 const BRK_INSTRUCTION_SIZE: usize = 4;
+
+// Index into EXCEPTION_TYPES: entry % 4
+const EXCEPTION_TYPE_IRQ: usize = 1;
 
 const EXCEPTION_TYPES: [&str; 4] = ["Synchronous", "IRQ", "FIQ", "SError"];
 const EXCEPTION_SOURCES: [&str; 4] = ["current EL with SP_EL0", "current EL with SP_ELx", "lower EL in AArch64", "lower EL in AArch32"];
@@ -89,7 +94,7 @@ fn data_abort_fault_status(esr: usize) -> usize {
 /// Set up exception handling: mask all interrupts, then install the D3OS vector table.
 /// Must only be called after ExitBootServices, because UEFI still relies on its own vectors.
 pub fn init() {
-    //TODO: austuschen wenn ich GIC hab... irgendwann mal..
+    // Everything stays masked until the GIC and the timer are set up, then unmask_irq opens IRQs
     mask_all();
     println!("DAIF after masking: {:#06b}", read_daif());
     println!("CurrentEL: EL{}", read_current_el());
@@ -135,6 +140,12 @@ fn exception_class_name(exception_class: usize) -> &'static str {
 /// Exception handler for all exceptions
 #[unsafe(no_mangle)]
 extern "C" fn handle_exception(frame: &mut TrapFrame, entry: usize) {
+    // IRQs come often (timer every 10 ms): no printing, ESR is not written for them anyway
+    if entry % 4 == EXCEPTION_TYPE_IRQ {
+        handle_irq();
+        return;
+    }
+
     let esr = read_esr();
     let exception_class = (esr >> 26) & 0x3f;
 
@@ -168,6 +179,25 @@ extern "C" fn handle_exception(frame: &mut TrapFrame, entry: usize) {
     }
 }
 
+
+/// The way of an IRQ, step 6 in gic.md: ask the GIC which one, do the work, tell the GIC it is done.
+/// Returning from here goes back through exception_common to eret, without ELR + 4:
+/// the interrupted instruction has not run yet
+fn handle_irq() {
+    let intid = gic::acknowledge();
+    match intid {
+        // nothing pending anymore: nothing to end, so no EOI
+        gic::SPURIOUS_INTID => return,
+        _ if intid == crate::timer::intid() => crate::timer::handle_interrupt(),
+        _ => panic!("unexpected IRQ INTID {}", intid),
+    }
+    gic::end_of_interrupt(intid);
+}
+
+/// Let IRQs through to this core (DAIF.I = 0). Only after the GIC and the device are set up
+pub fn unmask_irq() {
+    unsafe { core::arch::asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
+}
 
 //=======================================================
 // Exception trigger helpers for testing

@@ -198,23 +198,23 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
             acpi_tables::print_tables(&tables);
             acpi_tables::print_gic(&tables);
 
-            let gic = gic::Gic::init(
+            let gic = gic::Gic::new(
                 acpi_tables::gic_distributor_address(&tables),
                 acpi_tables::gic_redistributor_region(&tables),
             );
+            // Measured on purpose: shows why init sets a defined state instead of trusting the firmware
+            println!("GICv3 as the firmware left it:");
+            gic.print_state();
+            gic.init();
             println!("GICv3 ready:");
             gic.print_state();
 
-            // Timer on its own first, without interrupt: set it and poll until it is expired
             let (timer_intid, timer_flags) = acpi_tables::timer_interrupt(&tables);
             println!("Generic Timer: {} Hz, INTID {} (GTDT flags {:#x})", timer::frequency(), timer_intid, timer_flags);
-            let ticks = timer::frequency() / 100; // 10 ms
-            let start = timer::counter();
-            timer::set_timeout(ticks);
-            while !timer::is_expired() {
-                core::hint::spin_loop();
-            }
-            println!("timer expired after {} ticks, expected about {}", timer::counter() - start, ticks);
+            test_timer(&gic, timer_intid);
+
+            // From now on once per second, handle_interrupt prints a line
+            timer::start_periodic(timer_intid, timer::frequency());
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }
@@ -487,6 +487,37 @@ fn demo_translation(boot_info: &Aarch64BootInfo, allocated_frame: usize) {
         let walked = paging::translate(virtual_address);
         println!("  software walk {:x?}, MMU {:x?}", walked, mmu::translate_with_mmu(virtual_address));
     }
+}
+
+/// Generic Timer in two steps, every step measured (counter ticks)
+/// first on its own by polling, then the same timer as interrupt through the GIC
+fn test_timer(gic: &gic::Gic, timer_intid: u32) {
+    const TEST_INTERRUPTS: u64 = timer::INTERRUPTS_PER_SECOND; // 1 s
+    let interval = timer::frequency() / timer::INTERRUPTS_PER_SECOND; // 10 ms in counter ticks
+
+    // 1. Polling that sets it and wait until it is expired, no GIC involved
+    let start = timer::counter();
+    timer::set_timeout(interval);
+    while !timer::is_expired() {
+        core::hint::spin_loop();
+    }
+    println!("timer expired after {} ticks, expected about {}", timer::counter() - start, interval);
+
+    // 2. Interrupt: GIC on for its INTID, then let IRQs through DAIF last
+    let start = timer::counter();
+    timer::start_periodic(timer_intid, interval);
+    gic.enable(timer_intid);
+    exception::unmask_irq();
+    while timer::interrupt_count() < TEST_INTERRUPTS {
+        // sleep until the next interrupt; no nomem, the handler changes the count meanwhile
+        unsafe { core::arch::asm!("wfi", options(nostack, preserves_flags)) };
+    }
+    println!(
+        "{} timer interrupts after {} ticks, expected about {}",
+        TEST_INTERRUPTS,
+        timer::counter() - start,
+        TEST_INTERRUPTS * interval
+    );
 }
 
 /// Allocate a few frames, check they are aligned and back to back, and that the memory is usable.
