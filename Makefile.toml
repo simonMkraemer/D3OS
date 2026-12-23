@@ -232,10 +232,9 @@ args = [ "test" ]
 # Build tasks
 
 [tasks.link-members]
-env = { RUSTFLAGS="--cfg getrandom_backend=\"rdrand\"" }
+env = { KERNEL_ARCH = "x86_64", RUSTFLAGS="--cfg getrandom_backend=\"rdrand\"" }
 run_task = { name = "link", fork = true }
 dependencies = [ "create-initrd-directory" ]
-env = { KERNEL_ARCH = "x86_64" }
 
 [tasks.link-members-arm]
 cwd = "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}/os/kernel"
