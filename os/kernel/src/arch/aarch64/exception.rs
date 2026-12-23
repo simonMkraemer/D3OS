@@ -35,7 +35,14 @@ pub struct TrapFrame {
     pub elr: usize,
     pub spsr: usize,
     _padding: usize,
+    // FP/SIMD state of the interrupted code (offset 272, 16 byte aligned)
+    pub q: [u128; 32],
+    pub fpcr: usize,
+    pub fpsr: usize,
 }
+
+// boot.S reserves TRAP_FRAME_SIZE bytes: the compiler checks both agree
+const _: () = assert!(size_of::<TrapFrame>() == 800);
 
 /// Current Exception Level (CurrentEL bits [3:2]).
 // https://support.arm.com/documentation/ddi0601/2025-03/AArch64-Registers/CurrentEL--Current-Exception-Level
@@ -206,7 +213,7 @@ pub fn trigger_breakpoint() {
     unsafe { core::arch::asm!("brk #0", clobber_abi("C")) };
 }
 
-#[warn(dead_code)] //annoys me; only used when trigger in start.rs
+#[allow(dead_code)] //annoys me; only used when trigger in start.rs
 pub fn trigger_data_abort() {
     let addr = 0xFFFF_0000_0000_0000 as *const u64;
     unsafe {

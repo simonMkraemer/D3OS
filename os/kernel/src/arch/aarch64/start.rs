@@ -215,6 +215,7 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
 
             // From now on once per second, handle_interrupt prints a line
             timer::start_periodic(timer_intid, timer::frequency());
+            test_fp_preserved();
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }
@@ -486,6 +487,37 @@ fn demo_translation(boot_info: &Aarch64BootInfo, allocated_frame: usize) {
         paging::print_walk(virtual_address);
         let walked = paging::translate(virtual_address);
         println!("  software walk {:x?}, MMU {:x?}", walked, mmu::translate_with_mmu(virtual_address));
+    }
+}
+
+/// FP/SIMD registers survive an IRQ
+/// put a pattern into v0, sleep through timer interrupts, read v0 back
+/// All in one asm block, so the compiler cannot use v0 in between
+/// it only fails if the handler really touches v0
+fn test_fp_preserved() {
+    const PATTERN: u64 = 0x0123_4567_89ab_cdef;
+    let interrupts_before = timer::interrupt_count();
+    let after: u64;
+
+    unsafe {
+        core::arch::asm!(
+        "dup v0.2d, {pattern}",
+        "wfi",
+        "wfi",
+        "mov {after}, v0.d[0]",
+        pattern = in(reg) PATTERN,
+        after = out(reg) after,
+        out("v0") _,
+        options(nostack, preserves_flags)
+        )
+    };
+
+    let interrupts = timer::interrupt_count() - interrupts_before;
+    assert!(interrupts > 0, "no IRQ came in during the FP/SIMD test");
+    if after == PATTERN {
+        println!("FP/SIMD preserved across {} IRQs: v0 = {:#x}", interrupts, after);
+    } else {
+        println!("ERROR: FP/SIMD not preserved, v0 = {:#x} instead of {:#x}", after, PATTERN);
     }
 }
 
