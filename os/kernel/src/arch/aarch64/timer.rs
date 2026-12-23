@@ -94,9 +94,8 @@ pub fn interrupt_count() -> u64 {
 pub fn handle_interrupt() {
     set_timeout(INTERVAL.load(Ordering::Relaxed));
     INTERRUPT_COUNT.fetch_add(1, Ordering::Relaxed);
-    // Demo only: a handler should stay short, and FP/SIMD registers are not saved yet.
-    // Only at 1 s or slower, the 10 ms test would flood the log
+
     if INTERVAL.load(Ordering::Relaxed) >= frequency() {
-        println!("timer interrupt {}", interrupt_count());
+        //println!("timer interrupt {}", interrupt_count());
     }
 }

@@ -15,6 +15,7 @@ mod heap;
 mod acpi_tables;
 mod gic;
 mod timer;
+mod thread;
 
 use crate::framebuffer::Framebuffer;
 use crate::framebuffer::FramebufferInfo;
@@ -216,6 +217,7 @@ pub extern "C" fn start_aarch64(x0: usize, x1: usize, _x2: usize, _x3: usize) ->
             // From now on once per second, handle_interrupt prints a line
             timer::start_periodic(timer_intid, timer::frequency());
             test_fp_preserved();
+            test_threads(&mut frame_allocator);
         }
         None => println!("no ACPI RSDP from the bootloader"),
     }
@@ -487,6 +489,35 @@ fn demo_translation(boot_info: &Aarch64BootInfo, allocated_frame: usize) {
         paging::print_walk(virtual_address);
         let walked = paging::translate(virtual_address);
         println!("  software walk {:x?}, MMU {:x?}", walked, mmu::translate_with_mmu(virtual_address));
+    }
+}
+
+/// Two kernel threads next to start_aarch64, cooperative: everyone prints and yields.
+/// Expected order: main 0, A 0, B 0, main 1, A 1, B 1, ... then start_aarch64 goes on, A and B stay frozen in their yield_now
+fn test_threads(frame_allocator: &mut frames::BumpFrameAllocator) {
+    const ROUNDS: usize = 3;
+    thread::init();
+    thread::spawn(thread_a, frame_allocator);
+    thread::spawn(thread_b, frame_allocator);
+
+    for round in 0..ROUNDS {
+        println!("main {}", round);
+        thread::yield_now();
+    }
+    println!("threads test done, back in start_aarch64");
+}
+
+fn thread_a() {
+    for round in 0.. {
+        println!("  A {}", round);
+        thread::yield_now();
+    }
+}
+
+fn thread_b() {
+    for round in 0.. {
+        println!("    B {}", round);
+        thread::yield_now();
     }
 }
 
