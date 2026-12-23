@@ -31,6 +31,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::{vec};
 use alloc::vec::Vec;
+use d3os::copy_from_slice_sizechecked;
 use syscall::return_vals::Errno;
 use uuid::Uuid;
 use core::{panic, ptr};
@@ -47,6 +48,9 @@ use thingbuf::mpsc::{Sender};
 use crate::device::apic::get_apic_id;
 use crate::device::cpu::{disable_int_nested, enable_int_nested};
 use crate::process::core_local_storage::{cls, current_core_id, scheduler, tss_static};
+use crate::sync::irqsave_spinlock::IrqSaveGuard;
+use crate::device::cpu;
+
 
 // thread IDs
 pub static THREAD_ID_COUNTER: AtomicUsize = AtomicUsize::new(1);
@@ -54,28 +58,34 @@ static ACTIVE_CPUS: AtomicU32 = AtomicU32::new(1);  //BP automatically
 
 /// Global set of "alive" thread IDs (across all cores).
 /// Presence means: joining on this tid should block (unless it exits concurrently).
-static ACTIVE_TIDS: Once<Mutex<Map<usize, ()>>> = Once::new();
+static ACTIVE_TIDS: Once<Mutex<Vec<(Uuid, usize)>>> = Once::new();
 
 #[inline]
-pub fn active_tids() -> &'static Mutex<Map<usize, ()>> {
-    ACTIVE_TIDS.call_once(|| Mutex::new(Map::new()))
+pub fn active_tids() -> &'static Mutex<Vec<(Uuid, usize)>> {
+    ACTIVE_TIDS.call_once(|| Mutex::new(Vec::new()))
+}
+
+pub fn active_threads_for_process(process_id: &Uuid) -> Vec<usize> {
+    active_tids().lock().iter().filter(|(pid, _)| *pid == *process_id).map(|(_, tid)| *tid).collect()
 }
 
 #[inline]
-fn mark_thread_alive(tid: usize) {
-    let mut set = active_tids().lock();
-    set.insert(tid, ());
+fn mark_thread_alive(pid: Uuid, tid: usize) {
+    active_tids().lock().push((pid, tid));
 }
 
 #[inline]
 fn mark_thread_dead(tid: usize) {
-    let mut set = active_tids().lock();
-    set.remove(&tid);
+    let mut tids = active_tids().lock();
+    let pos = tids.iter().position(|t| t.1 == tid);
+    if let Some(p) = pos {
+        tids.remove(p);
+    }
 }
 
 #[inline]
 pub fn is_thread_alive(tid: usize) -> bool {
-    active_tids().lock().contains_key(&tid)
+    active_tids().lock().iter().any(|t| t.1 == tid)
 }
 
 #[inline]
@@ -191,16 +201,22 @@ impl Scheduler {
         }
     }
 
-
-    /// Get all active thread IDs
-    pub fn active_thread_ids(&self) -> Vec<usize> {
-        Vec::from_iter(active_tids().lock().iter().cloned().map(|t | t.0))
-    }
-
     /// Return the current running thread
     pub fn current_thread(&self) -> Arc<Thread> {
         self.try_current_thread()
             .expect("Trying to access current thread before initialization!")
+    }
+
+    /// Return the id of the process that owns the current thread.
+    ///
+    /// Uses `try_current_thread` because the naming service is initialized at boot
+    /// before the scheduler has a current thread. `Uuid::nil()` is the kernel
+    /// process id (see `Process::new_kernel`), so kernel- and boot-time opens are
+    /// owned by the kernel process, which never exits and is never reclaimed.
+    pub fn current_pid(&self) -> Uuid {
+        self.try_current_thread()
+            .map(|thread| thread.process().id())
+            .unwrap_or_else(Uuid::nil)
     }
 
     /// Return reference to current thread, if possible.
@@ -222,6 +238,8 @@ impl Scheduler {
     pub fn thread(&self, thread_id: usize) -> Option<Arc<Thread>> {
         self.ready_state.lock().ready_queue
             .iter()
+            .chain(self.blocked_list.lock().iter())
+            .chain(self.sleep_list.lock().iter().map(|e| &e.0))
             .find(|thread| thread.id() == thread_id)
             .cloned()
     }
@@ -251,8 +269,8 @@ impl Scheduler {
 
     /// Insert `thread` into the ready queue of the scheduler
     pub fn ready(&self, thread: Arc<Thread>) {
-        let id = thread.id();
-        mark_thread_alive(id);
+        let tid = thread.id();
+        mark_thread_alive(thread.process().id(), tid);
 
         // If we get the lock on 'self.state' but not on 'self.join_map' the system hangs.
         // The scheduler is not able to switch threads anymore, because of 'self.state' is locked,
@@ -271,8 +289,8 @@ impl Scheduler {
         state.ready_queue.push_front(thread);
 
         // Don't override value if key present
-        if !join_map.contains_key(&id){
-            join_map.insert(id, Vec::new());
+        if !join_map.contains_key(&tid){
+            join_map.insert(tid, Vec::new());
         }
     }
 
@@ -338,6 +356,31 @@ impl Scheduler {
         }
     }
 
+    /// Block calling thread and unlock guard
+    /// Used only by wait_queue::wait
+    pub fn block_and_release<T>(&self, guard: IrqSaveGuard<'_, T>) {
+        let state = self.get_ready_state();
+        if !state.initialized {
+            // Scheduler is not initialized yet, so We panic
+            panic!("Scheduler: Cannot block thread before scheduler is initialized!");
+        } else {
+            let thread = self.current_thread();
+            thread.set_state(ThreadState::Blocked);
+            self.blocked_list.lock().push(Arc::clone(&thread));
+            dec_rq_len();
+
+            // Unlock guard but keep irqs off because an ISR calling notify/unblock 
+            // on this core would spin forever. Reason is we are holding the lock 
+            // on ready_state which is released when switching threads
+            let ie_prev = guard.unlock_keep_irqs_off();
+            self.block_and_switch(state);
+
+            // we continue here after being unblocked
+            cpu::enable_int_nested(ie_prev);
+        }
+    }
+
+
     /// Helper function for switching a thread not caused by an interrupt
     pub fn switch_thread_no_interrupt(&self) {
         self.switch_thread(false);
@@ -397,14 +440,40 @@ impl Scheduler {
         let current = self.current_thread();
         current.set_state(ThreadState::Exited);
 
+        debug!("Exiting thread [{}]", current.id());
+
         // Mark dead globally *before* waking joiners, so joiners racing in will observe "dead"
         mark_thread_dead(current.id());
         self.unjoin(current.id(), &mut ready_state);
 
+        // Drop last_fpu_context reference in ready_state
+        if ready_state.last_fpu_thread.as_ref().filter(|&thread| thread.id() == current.id()).is_some() {
+            if let Some(fpu_ref) = ready_state.last_fpu_thread.take() {
+                drop(fpu_ref);
+            }
+        }
+
+        drop(current); // manually drop thread ref count because we do not return from block_and_switch
         dec_rq_len();
-        drop(current); // Decrease Rc manually, because block() does not return
         self.block_and_switch(ready_state);
         unreachable!()
+    }
+
+    /// If the current thread was asked to die, exit on this stack so syscall
+    /// locks are released first. A killed thread is exactly a cooperative
+    /// `ThreadExit`; process-level teardown (if this is the process's last
+    /// thread) happens inside `exit`. Never returns when killed.
+    pub fn exit_if_killed(&self) {
+        // check if current thread exists
+        let Some(thread) = self.try_current_thread() else {
+            return;
+        };
+        // check if current thread kill was requested
+        if !thread.is_kill_requested() {
+            return;
+        }
+        drop(thread);
+        self.exit();
     }
 
     /// Kill the thread with the id `thread_id`, if it is on the same Core
@@ -424,55 +493,67 @@ impl Scheduler {
     /// Kill the thread with the id `thread_id`, if it is on the same Core
     /// goes through ready_queue, sleep_list, blocked_list, and join_map in this order
     /// returns true if a thread with the given id was found
-    fn kill_locally(&self, thread_id: usize, state: &mut ReadyState) -> bool {
-        if is_thread_alive(thread_id) == false { return true; }
-        let mut changed = false;
+    fn kill_locally(&self, thread_id: usize, ready_state: &mut ReadyState) -> bool {
 
-        // check ready_queue
-        let mut before = state.ready_queue.len();
-        state.ready_queue.retain(|thread| thread.id() != thread_id);
-        let mut after = state.ready_queue.len();
-        if before != after {
-            changed = true;
-        }
-        if !changed {
-            {   // check sleep_list
+        if is_thread_alive(thread_id) == false { return true; }
+
+        let current_thread = scheduler().current_thread();
+        
+        
+        #[derive(Debug, PartialEq)]
+        enum Where { Current, ReadyQueue, SleepList, BlockList, JoinMap }
+        
+        let found = 'find_thread: {
+            // Check if the current thread is the target thread
+            if thread_id == current_thread.id() {
+                break 'find_thread Some((current_thread, Where::Current));
+            }
+            // check ready_queue
+            if let Some(pos) = ready_state.ready_queue.iter().position(|thread| thread.id() == thread_id) {
+                break 'find_thread Some((ready_state.ready_queue.remove(pos).unwrap(), Where::ReadyQueue));
+            }
+            {  // check sleep list
                 let mut sleep_list = self.sleep_list.lock();
-                before = sleep_list.len();
-                sleep_list.retain(|(thread, _)| thread.id() != thread_id);
-                after = state.ready_queue.len() + sleep_list.len();
-            }
-            if before != after {
-                changed = true;
-            }
-            if!changed {
-                {   // check Block List
-                    let mut blocked_list = self.blocked_list.lock();
-                    let before = blocked_list.len();
-                    blocked_list.retain(|t| t.id() != thread_id);
-                    if blocked_list.len() != before {
-                        changed = true;
-                    }
+                if let Some(pos) = sleep_list.iter().position(|(thread, _)| thread.id() == thread_id) {
+                    break 'find_thread Some(((sleep_list.remove(pos).0), Where::SleepList));
                 }
-                if !changed {
-                    // check all join_map's
-                    let mut join_map = self.join_map.lock();
-                    for (_target, wait_list) in join_map.iter_mut() {
-                        let before = wait_list.len();
-                        wait_list.retain(|t| t.id() != thread_id);
-                        if wait_list.len() != before {
-                            changed = true;
-                        }
+            }
+            {  // check block list
+                let mut block_list = self.blocked_list.lock();
+                if let Some(pos) = block_list.iter().position(|thread| thread.id() == thread_id) {
+                    break 'find_thread Some(((block_list.remove(pos)), Where::BlockList));
+                }
+            }
+            {  // check join map
+                let mut join_map = self.join_map.lock();
+                for (_, wait_list) in join_map.iter_mut() {
+                    if let Some(pos) = wait_list.iter().position(|thread| thread.id() == thread_id) {
+                        // return here, or could a thread join on multiple?
+                        break 'find_thread Some(((wait_list.remove(pos)), Where::JoinMap));
                     }
                 }
             }
+            None
+        };
+
+        if let Some((thread, found_where)) = found {
+            
+            debug!("Requesting kill for thread [{}], found on CPU {} in {:?}", thread_id, current_core_id(), found_where);
+
+            thread.request_kill();
+
+            match found_where {
+                Where::SleepList | Where::BlockList | Where::JoinMap => {
+                    ready_state.ready_queue.push_front(thread);
+                    inc_rq_len();
+                },
+                _ => {},
+            }
+
+            true
+        } else {
+            false
         }
-        if changed {
-            mark_thread_dead(thread_id);
-            self.unjoin(thread_id, state);
-            dec_rq_len();
-        }
-        changed
     }
 
     /// Gives out current thread id, then calls other debug methods
@@ -654,6 +735,45 @@ impl Scheduler {
         if is_thread_alive(tid) {
             drop(state); // release ready_state before cross-core scheduling
             schedule_on_all_others(MessageItem::Cmd(MessageCmd::Deblock { pid, tid }));
+            return true;
+        }
+
+        false
+    }
+
+    /// Unsleep, i.e. prematurely wake up thread with given (pid, tid). \
+    /// Returns true if thread was sleeping, and successfully unslept.
+    pub fn unsleep(&self, pid: Uuid, tid: usize) -> bool {
+        
+        let mut state = self.get_ready_state();
+        
+        // 1. check sleep list
+        let mut sleep_list = self.sleep_list.lock();
+        if let Some(pos) = sleep_list.iter().position(|(t, _ms)| t.id() == tid && t.process().id() == pid) {
+            let thread = sleep_list.swap_remove(pos).0;
+            thread.set_state(ThreadState::Ready);
+            state.ready_queue.push_front(Arc::clone(&thread));
+            inc_rq_len();
+            return true;
+        }
+
+        // 2. check if thread isn't sleeping at all
+        // 2a. check current thread
+        let curr_thread = self.current_thread();
+        if curr_thread.id() == tid && curr_thread.process().id() == pid {
+            return false;
+        }
+
+        // 2b. check ready_queue
+        if state.ready_queue.iter().any(|t| t.id() == tid && t.process().id() == pid) {
+            // Already runnable (e.g. a previous wakeup raced in); nothing to do
+            return false;
+        }
+
+        // 3. thread isn't on this core; send message to the other cores
+        if is_thread_alive(tid) {
+            drop(state); // release ready_state before cross-core scheduling
+            schedule_on_all_others(MessageItem::Cmd(MessageCmd::Unsleep { pid, tid }));
             return true;
         }
 
@@ -938,8 +1058,7 @@ impl Scheduler {
 
         // Copy to caller buffer (truncate if needed)
         let bytes = out.as_bytes();
-        let len = core::cmp::min(bytes.len(), buffer.len());
-        buffer[..len].copy_from_slice(&bytes[..len]);
+        let len = copy_from_slice_sizechecked!(buffer, bytes);
         Ok(len)
     }
 
@@ -968,6 +1087,20 @@ impl Scheduler {
                     .iter().position(|t| t.id() == tid && t.process().id() == pid)
                 {
                     let thread = blocked_list.remove(pos);
+                    thread.set_state(ThreadState::Running);
+                    state.ready_queue.push_front(thread);
+                    inc_rq_len();
+                }
+            }
+            // If the thread is locally sleeping, requeue it.
+            MessageCmd::Unsleep { pid, tid } => {
+                if is_thread_alive(tid) == false { return; }
+                let mut sleep_list = self.sleep_list.lock();
+
+                if let Some(pos) = sleep_list
+                    .iter().position(|(t, _ms)| t.id() == tid && t.process().id() == pid)
+                {
+                    let thread = sleep_list.swap_remove(pos).0;
                     thread.set_state(ThreadState::Running);
                     state.ready_queue.push_front(thread);
                     inc_rq_len();
@@ -1101,6 +1234,9 @@ pub enum MessageCmd {
     /// "If you have this thread in your local blocked list, wake it."
     Deblock { pid: Uuid, tid: usize },
 
+    /// "If you have this thread in your local sleep list, wake it."
+    Unsleep { pid: Uuid, tid: usize },
+
     /// "If you have this thread, kill it."
     Kill { tid: usize },
 }
@@ -1143,7 +1279,7 @@ pub fn schedule_on(target_id: usize, item: MessageItem) -> Result<(), MessageIte
     }
 }
 
-/// Schedules a cmd (wrapped in a MessageItem) on ALL remote cores
+/// Schedules a cmd (wrapped in a MessageItem) on ALL remote cores \
 /// Does not send reschedule IPI's since only one core needs to actually do something
 pub fn schedule_on_all_others(item: MessageItem) {
     let own_id = current_core_id() as usize;
@@ -1209,7 +1345,7 @@ pub fn inc_rq_len() {
 /// Owner function to decrease the runqueue length of the current core.
 pub fn dec_rq_len() {
     let id = current_core_id() as usize;
-    per_cpu_ref(id).rq_len.fetch_sub(1, Ordering::Release); // Release for stronger publication before donating
+    per_cpu_ref(id).rq_len.fetch_sub(1, Ordering::Release);
 }
 /// Owner function to read the runqueue length of the current core.
 pub fn read_rq_len() -> u32 {

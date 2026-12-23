@@ -13,6 +13,7 @@
 #![feature(map_try_insert)]
 #![no_std]
 
+use crate::device::acpi_handler::AcpiHandler;
 use crate::device::apic::Apic;
 use crate::device::cpu::Cpu;
 use crate::device::pci::PciBus;
@@ -24,27 +25,27 @@ use crate::device::speaker::Speaker;
 use crate::interrupt::interrupt_dispatcher::InterruptDispatcher;
 use crate::log::Logger;
 use crate::memory::PAGE_SIZE;
-use crate::memory::acpi_handler::AcpiHandler;
 use crate::memory::heap::KernelAllocator;
 use crate::process::process_manager::ProcessManager;
 use crate::process::scheduler::{MessageItem, PerCpuRef};
 use crate::syscall::sys_graphic::LfbInfo;
+use crate::memory::mem_map;
+use multiboot2::BootInformation;
 
+use ::log::{Level, Log, Record, error, info};
+use acpi::AcpiTables;
 use alloc::boxed::Box;
 use alloc::fmt::Write;
 use alloc::format;
-use alloc::vec::Vec;
-use chrono::{DateTime, FixedOffset, TimeDelta};
-use graphic::color::{BLUE, WHITE};
-use ::log::{Level, Log, Record, error};
-use acpi::AcpiTables;
 use alloc::string::String;
 use alloc::sync::Arc;
-use x86_64::instructions::interrupts;
+use alloc::vec::Vec;
+use chrono::{DateTime, FixedOffset, TimeDelta};
 use core::hint::spin_loop;
 use core::panic::PanicInfo;
-use device::tty::{TtyInput, TtyOutput};
+use d3os::const_string::ConstString;
 use graphic::buffered_lfb::BufferedLFB;
+use graphic::color::{BLUE, WHITE};
 use graphic::lfb::LFB;
 use multiboot2::ModuleTag;
 use spin::{Mutex, Once, RwLock};
@@ -52,12 +53,12 @@ use tar_no_std::TarArchiveRef;
 use thingbuf::mpsc;
 use thingbuf::mpsc::Receiver;
 use x86_64::PhysAddr;
+use x86_64::instructions::interrupts;
 use x86_64::structures::gdt::GlobalDescriptorTable;
 use x86_64::structures::idt::InterruptDescriptorTable;
 use x86_64::structures::paging::PhysFrame;
 use x86_64::structures::paging::frame::PhysFrameRange;
 use x86_64::structures::tss::TaskStateSegment;
-
 
 extern crate alloc;
 extern crate llfree;
@@ -65,68 +66,30 @@ extern crate llfree;
 #[macro_use]
 pub mod device;
 pub mod boot;
+pub mod boot_ap;
 pub mod consts;
 pub mod interrupt;
 pub mod log;
+pub mod log_screen;
 pub mod memory;
 pub mod naming;
 pub mod network;
 pub mod process;
 pub mod storage;
-pub mod syscall;
 pub mod sync;
-pub mod boot_ap;
+pub mod syscall;
+
 
 pub mod built_info {
     // The file has been placed there by the build script
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
 }
 
-/// static sized Strings using a u8 buffer
-/// 
-/// used for heap-less panics & logging
-#[derive(Debug, Copy, Clone)]
-pub struct D3OSStaticString<const SIZE: usize> {
-    buffer: [u8; SIZE],
-    index: usize,
-}
-
-impl <const SIZE: usize> D3OSStaticString<SIZE> {
-
-    pub const fn new() -> Self {
-        D3OSStaticString { buffer: ['\0' as u8; SIZE], index: 0 }
-    }
-
-    pub fn as_str(&self) -> Result<&str, core::str::Utf8Error> {
-        let utf8 = str::from_utf8(&self.buffer)?;
-        let utf8_trimmed = match utf8.find('\0') {
-            Some(i) => &utf8[0..i],
-            None => utf8,
-        };
-        Ok(utf8_trimmed)
-    }
-
-    pub fn clear(&mut self) {
-        self.buffer.fill('\0' as u8);
-        self.index = 0;
-    }
-}
-
-impl <const SIZE: usize> Write for D3OSStaticString<SIZE> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let i = self.index;
-        let l = core::cmp::min(self.buffer.len() - i, s.len());
-        self.buffer[i..(l+i)].copy_from_slice(&s.as_bytes()[..l]);
-        self.index = self.index.wrapping_add(l);
-        return Ok(());
-    }
-}
-
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     // make sure we never exit
     interrupts::disable();
-    
+
     // write the panic directly out to the serial port
     // this needs no allocations and should always work
     unsafe { logger().force_unlock() };
@@ -142,25 +105,23 @@ fn panic(info: &PanicInfo) -> ! {
 
     logger().log(&record);
 
-    let mut panic_message: D3OSStaticString<256> = D3OSStaticString::new();
+    let mut panic_message: ConstString<512> = ConstString::new();
     write!(panic_message, "{info}");
-    let panic_message_str = panic_message.as_str().expect("UTF-8 error in panic message!");
-    let panic_message_trimmed = match panic_message_str.find('\0') {
-        Some(i) => &panic_message_str[0..i],
-        None => panic_message_str,
-    };
-        
+
     // if we do have a terminal, try to print the error there, too
     let _lfb_info = BUFFERED_LFB.get().map(|lfb| {
         unsafe { lfb.force_unlock() };
         let mut lfb = lfb.try_lock().unwrap();
         let lfb_height = lfb.direct_lfb().height();
         let lfb_width = lfb.direct_lfb().width();
-        lfb.direct_lfb().fill_rect(lfb_width/8, lfb_height/4, lfb_width * 3 / 4, lfb_height/3, BLUE);
-        lfb.direct_lfb().draw_string(lfb_width/7, lfb_height/3, WHITE, BLUE, "D3OS has encountered an unknown error:");
+        lfb.direct_lfb()
+            .fill_rect(lfb_width / 8, lfb_height / 4, lfb_width * 3 / 4, lfb_height / 3, BLUE);
+        lfb.direct_lfb()
+            .draw_string(lfb_width / 7, lfb_height / 3, WHITE, BLUE, "D3OS has encountered an unknown error:");
 
-        for (line_idx, line) in panic_message_trimmed.split('\n').enumerate() {
-            lfb.direct_lfb().draw_string(lfb_width/7, lfb_height/3 + 48 + line_idx as u32 * 20, WHITE, BLUE, line);
+        for (line_idx, line) in panic_message.as_str().unwrap_or("UTF-8 error in panic info!").split('\n').enumerate() {
+            lfb.direct_lfb()
+                .draw_string(lfb_width / 7, lfb_height / 3 + 48 + line_idx as u32 * 20, WHITE, BLUE, line);
         }
         (lfb, lfb_height, lfb_width)
     });
@@ -181,17 +142,13 @@ fn panic(info: &PanicInfo) -> ! {
 static CPU: Once<Cpu> = Once::new();
 
 pub fn init_cpu_info() {
-    CPU.call_once(|| {
-        Cpu::new()
-    });
+    CPU.call_once(|| Cpu::new());
 }
 
 /// Returns a reference to the CPU info struct.
 pub fn cpu() -> &'static Cpu {
-    CPU.get()
-        .expect("Trying to access CPU info before initialization!")
+    CPU.get().expect("Trying to access CPU info before initialization!")
 }
-
 
 /// Check if EFI system table (and thus runtime services) are available.
 pub fn efi_services_available() -> bool {
@@ -216,14 +173,27 @@ pub fn now() -> Option<DateTime<FixedOffset>> {
                 };
 
                 Some(
-                    DateTime::parse_from_rfc3339(format!("{}-{:0>2}-{:0>2}T{:0>2}:{:0>2}:{:0>2}.{:0>9}{}", time.year(), time.month(), time.day(), time.hour(), time.minute(), time.second(), time.nanosecond(), timezone).as_str())
-                    .expect("Failed to parse date from EFI runtime services")
+                    DateTime::parse_from_rfc3339(
+                        format!(
+                            "{}-{:0>2}-{:0>2}T{:0>2}:{:0>2}:{:0>2}.{:0>9}{}",
+                            time.year(),
+                            time.month(),
+                            time.day(),
+                            time.hour(),
+                            time.minute(),
+                            time.second(),
+                            time.nanosecond(),
+                            timezone
+                        )
+                        .as_str(),
+                    )
+                    .expect("Failed to parse date from EFI runtime services"),
                 )
             } else {
                 None
             }
         }
-        Err(_) => None
+        Err(_) => None,
     }
 }
 
@@ -269,8 +239,7 @@ pub fn per_cpu_init(cpu_count: usize, capacity: usize) {
 
     let leaked_cpu_slice: &'static [PerCpuRef] = Box::leak(publics.into_boxed_slice());
     PER_CPU_REF.call_once(|| leaked_cpu_slice);
-    let leaked_receiver_slice: &'static [Mutex<Option<Receiver<Option<MessageItem>>>>]
-        = Box::leak(receivers.into_boxed_slice());
+    let leaked_receiver_slice: &'static [Mutex<Option<Receiver<Option<MessageItem>>>>] = Box::leak(receivers.into_boxed_slice());
     PER_CPU_RX.call_once(|| leaked_receiver_slice);
 }
 
@@ -308,9 +277,7 @@ pub fn init_acpi_tables(rsdp_addr: usize) {
 }
 
 pub fn acpi_tables() -> &'static Mutex<AcpiTables<AcpiHandler>> {
-    ACPI_TABLES
-        .get()
-        .expect("Trying to access ACPI tables before initialization!")
+    ACPI_TABLES.get().expect("Trying to access ACPI tables before initialization!")
 }
 
 /// Initial Ramdisk.
@@ -319,35 +286,39 @@ pub fn acpi_tables() -> &'static Mutex<AcpiTables<AcpiHandler>> {
 /// 'boot.rs' initializes this struct by calling 'init_initrd()' after obtaining the corresponding multiboot2 tag.
 static INIT_RAMDISK: Once<TarArchiveRef> = Once::new();
 
-pub fn get_initrd_frames(module: &ModuleTag) -> PhysFrameRange {
-    PhysFrameRange {
-        start: PhysFrame::from_start_address(PhysAddr::new(module.start_address() as u64))
-            .expect("Initial ramdisk is not page aligned"),
-        end: PhysFrame::from_start_address(
-            PhysAddr::new(module.end_address() as u64).align_up(PAGE_SIZE as u64),
-        )
-        .unwrap(),
-    }
+pub fn reserve_initrd_frames<'a>(multiboot: &'a BootInformation<'a>) -> &'a ModuleTag {
+    let initrd_tag = multiboot
+        .module_tags()
+        .find(|module| module.cmdline().is_ok_and(|name| name == "initrd"))
+        .expect("Initrd not found!");
+
+    let initrd_region = PhysFrameRange {
+        start: PhysFrame::from_start_address(PhysAddr::new(initrd_tag.start_address() as u64)).expect("Initial ramdisk is not page aligned"),
+        end: PhysFrame::from_start_address(PhysAddr::new(initrd_tag.end_address() as u64).align_up(PAGE_SIZE as u64)).unwrap(),
+    };
+
+    info!(
+        "Initrd region:       [{:#x} - {:#x}], #frames: [{}]",
+        initrd_region.start.start_address().as_u64(),
+        initrd_region.end.start_address().as_u64(),
+        initrd_region.len()
+    );
+
+    mem_map::insert_reserved(initrd_region);
+    initrd_tag
 }
 
 pub fn init_initrd(module: &ModuleTag) {
     INIT_RAMDISK.call_once(|| {
-        let initrd_bytes = unsafe {
-            core::slice::from_raw_parts(
-                module.start_address() as *const u8,
-                (module.end_address() - module.start_address()) as usize,
-            )
-        };
+        let initrd_bytes =
+            unsafe { core::slice::from_raw_parts(module.start_address() as *const u8, (module.end_address() - module.start_address()) as usize) };
 
-        TarArchiveRef::new(initrd_bytes)
-            .expect("Failed to create TarArchiveRef from Multiboot2 module")
+        TarArchiveRef::new(initrd_bytes).expect("Failed to create TarArchiveRef from Multiboot2 module")
     });
 }
 
 pub fn initrd() -> &'static TarArchiveRef<'static> {
-    INIT_RAMDISK
-        .get()
-        .expect("Trying to access initial ramdisk before initialization!")
+    INIT_RAMDISK.get().expect("Trying to access initial ramdisk before initialization!")
 }
 
 /// Kernel Allocator.
@@ -407,8 +378,7 @@ pub fn init_apic() {
 }
 
 pub fn apic() -> &'static Apic {
-    APIC.get()
-        .expect("Trying to access APIC before initialization!")
+    APIC.get().expect("Trying to access APIC before initialization!")
 }
 
 /// Programmable Interval Timer.
@@ -459,32 +429,6 @@ pub fn serial_port() -> Option<Arc<SerialPort>> {
     }
 }
 
-/// TTY-IO-Buffer (Workaround for missing pipes)
-/// Used to buffer IO streams between applications and Terminal
-///
-/// Author: Sebastian Keller
-static TTY_INPUT: Once<Arc<TtyInput>> = Once::new();
-static TTY_OUTPUT: Once<Arc<TtyOutput>> = Once::new();
-
-pub fn init_tty() {
-    TTY_INPUT.call_once(|| Arc::new(TtyInput::new()));
-    TTY_OUTPUT.call_once(|| Arc::new(TtyOutput::new()));
-}
-
-pub fn tty_input() -> Arc<TtyInput> {
-    let tty_input = TTY_INPUT
-        .get()
-        .expect("Trying to access tty input before initialization!");
-    Arc::clone(tty_input)
-}
-
-pub fn tty_output() -> Arc<TtyOutput> {
-    let tty_output = TTY_OUTPUT
-        .get()
-        .expect("Trying to access tty output before initialization!");
-    Arc::clone(tty_output)
-}
-
 /// PS/2 Controller.
 /// Used to access PS/2 devices like the keyboard or mouse. Currently only the keyboard is supported.
 static PS2: Once<Arc<PS2>> = Once::new();
@@ -512,17 +456,13 @@ fn init_ps2() -> Arc<PS2> {
 pub fn keyboard() -> Option<Arc<Keyboard>> {
     PS2.call_once(init_ps2);
 
-    PS2.get()
-        .expect("Trying to access PS/2 devices before initialization!")
-        .keyboard()
+    PS2.get().expect("Trying to access PS/2 devices before initialization!").keyboard()
 }
 
 pub fn mouse() -> Option<Arc<Mouse>> {
     PS2.call_once(init_ps2);
 
-    PS2.get()
-        .expect("Trying to access PS/2 devices before initialization!")
-        .mouse()
+    PS2.get().expect("Trying to access PS/2 devices before initialization!").mouse()
 }
 
 /// PCI Bus.
@@ -535,29 +475,22 @@ pub fn init_pci() {
 }
 
 pub fn pci_bus() -> &'static PciBus {
-    PCI.get()
-        .expect("Trying to access PCI bus before initialization!")
+    PCI.get().expect("Trying to access PCI bus before initialization!")
 }
 
 static BUFFERED_LFB: Once<Mutex<BufferedLFB>> = Once::new();
 
 pub fn init_lfb(buffer: *mut u8, pitch: u32, width: u32, height: u32, bpp: u8) {
-    BUFFERED_LFB.call_once(|| {
-        Mutex::new(BufferedLFB::new(LFB::new(
-            buffer, pitch, width, height, bpp,
-        )))
-    });
+    BUFFERED_LFB.call_once(|| Mutex::new(BufferedLFB::new(LFB::new(buffer, pitch, width, height, bpp))));
 }
 
 pub fn buffered_lfb() -> &'static Mutex<BufferedLFB> {
-    BUFFERED_LFB
-        .get()
-        .expect("Trying to access buffered LFB before initialization!")
+    BUFFERED_LFB.get().expect("Trying to access buffered LFB before initialization!")
 }
 
 /// Framebuffer information
 /// Remembered from boot, to be able to map to User-Space
-/// 
+///
 /// Author: Sebastian Keller
 static LFB_INFO: Once<LfbInfo> = Once::new();
 
@@ -572,14 +505,12 @@ pub fn init_lfb_info(address: u64, pitch: u32, width: u32, height: u32, bpp: u8)
 }
 
 pub fn lfb_info() -> &'static LfbInfo {
-    LFB_INFO
-        .get()
-        .expect("Trying to access lfb info before initialization")
+    LFB_INFO.get().expect("Trying to access lfb info before initialization")
 }
 
 /// System information
 /// Remembered from boot, to be able to expose to User-Space
-/// 
+///
 /// Author: Sebastian Keller
 pub struct BootInfo {
     pub bootloader_name: String,
@@ -592,7 +523,5 @@ pub fn init_boot_info(bootloader_name: String) {
 }
 
 pub fn boot_info() -> &'static BootInfo {
-    BOOT_INFO
-        .get()
-        .expect("Trying to access boot info before initialization")
+    BOOT_INFO.get().expect("Trying to access boot info before initialization")
 }

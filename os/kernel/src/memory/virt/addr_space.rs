@@ -1,5 +1,5 @@
 /* ╔═════════════════════════════════════════════════════════════════════════╗
-   ║ Module: virtual memory management                                       ║
+   ║ Module: addr_space (virtual memory management)                          ║
    ╟─────────────────────────────────────────────────────────────────────────╢
    ║ Functions related to a virtual memory management of a process address   ║
    ║ space. This includes managing virtual memory areas, allocating frames   ║
@@ -57,29 +57,29 @@ use x86_64::structures::paging::{Page, PageTableFlags, Size4KiB};
 
 use crate::cpu;
 use crate::memory;
-use crate::memory::dram;
+use crate::memory::mem_map;
 use crate::memory::pages;
 use crate::memory::pages::Paging;
 use crate::memory::vma::{VirtualMemoryArea, VmaType};
 use crate::memory::{MemorySpace, PAGE_SIZE};
 
 /// Clone address space. Used during process creation.
-pub fn clone_address_space(other: &VirtualAddressSpace) -> Arc<Paging> {
-    Arc::new(Paging::from_other(&other.page_tables()))
+pub fn clone_address_space(other: &VirtualAddressSpace) -> Paging {
+    Paging::from_other(&other.page_tables())
 }
 
 /// Create kernel address space. Used during process creation.
-pub fn create_kernel_address_space() -> Arc<Paging> {
+pub fn create_kernel_address_space() -> Paging {
     let address_space = Paging::new(4);
     // map all physical addresses 1:1
-    let max_phys_addr = dram::limit();
+    let max_phys_addr = mem_map::available_end();
     let range = PageRange {
         start: Page::containing_address(VirtAddr::zero()),
         end: Page::containing_address(VirtAddr::new(max_phys_addr)),
     };
 
     address_space.map(range, MemorySpace::Kernel, PageTableFlags::PRESENT | PageTableFlags::WRITABLE);
-    Arc::new(address_space)
+    address_space
 }
 
 /// Return the last useable virtual address in canonical form
@@ -104,14 +104,17 @@ pub fn pfr_from_pr_identity(pr: PageRange) -> PhysFrameRange {
 /// All data related to a virtual address space of a process.
 pub struct VirtualAddressSpace {
     virtual_memory_areas: RwLock<BTreeMap<VirtAddr, Arc<VirtualMemoryArea>>>, // sorted by start address of vma
-    page_tables: Arc<Paging>,                                                 // page tables of this address space
-    first_usable_user_addr: VirtAddr,                                         // first usable user address (fixed constant)
-    last_usable_user_addr: VirtAddr,                                          // last usable user address (fixed by cpu model) - inclusive
+    /// page tables of this address space
+    page_tables: Paging,
+    /// first usable user address (fixed constant)
+    first_usable_user_addr: VirtAddr,
+    /// last usable user address (fixed by cpu model) - inclusive
+    last_usable_user_addr: VirtAddr,
 }
 
 impl VirtualAddressSpace {
     /// Initialize a new virtual address space with the given `page_tables`.
-    pub fn new(page_tables: Arc<Paging>) -> Self {
+    pub fn new(page_tables: Paging) -> Self {
         let first_usable_user_addr = VirtAddr::new(crate::consts::USER_SPACE_START as u64);
         let last_usable_user_addr: VirtAddr = VirtAddr::new(last_usable_virtual_address());
 
@@ -127,8 +130,8 @@ impl VirtualAddressSpace {
         self.page_tables.load();
     }
 
-    pub fn page_tables(&self) -> Arc<Paging> {
-        Arc::clone(&self.page_tables)
+    pub fn page_tables(&self) -> &Paging {
+        &self.page_tables
     }
 
     /// Tries to allocate a virtual memory region for `num_pages` pages for the given `space`, `typ`, and `tag` in the address space `self`. \
@@ -521,6 +524,23 @@ impl VirtualAddressSpace {
     /// Manually get the physical address of a virtual address in this address space. \
     pub fn get_phys(&self, virt_addr: u64) -> Option<PhysAddr> {
         self.page_tables.translate(VirtAddr::new(virt_addr))
+    }
+
+    /// Wrapper for manually translating a raw pointer using this address space
+    pub fn translate_ptr<T>(&self, ptr: *const T) -> Option<*const T> {
+        //self.translate_any(ptr, |x| x as u64, |x| x as *const T)
+        self.get_phys(ptr as u64).map(|phys| phys.as_u64() as *const T)
+    }
+
+    /// Wrapper for manually translating a mut raw pointer using this address space
+    pub fn translate_ptr_mut<T>(&self, ptr: *mut T) -> Option<*mut T> {
+        //self.translate_any(ptr, |x| x as u64, |x| x as *mut T)
+        self.get_phys(ptr as u64).map(|phys| phys.as_u64() as *mut T)
+    }
+
+    /// Wrapper for manually translating any variable type using this address space
+    pub fn translate_any<T, U, F, G>(&self, any: T, to_addr: F, from_addr: G) -> Option<U> where F: Fn(T) -> u64, G: Fn(u64) -> U {
+        self.get_phys(to_addr(any)).map(|phys| from_addr(phys.as_u64()))
     }
 
     /// Copy `total_bytes_to_copy` from `src_ptr` in the `self` address space to `dest_page_start` in the `dest_process` address space. \

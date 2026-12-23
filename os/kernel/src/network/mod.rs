@@ -3,6 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use smoltcp::socket::dns::GetQueryResultError;
+use uuid::Uuid;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::ops::Deref;
 use core::ptr;
@@ -28,7 +29,7 @@ static SOCKETS: Once<RwLock<SocketSet>> = Once::new();
 /// We use this to check whether a process can access a particular socket.
 /// We can't just create a SocketSet per process because smoltcp drops all
 /// packets for non-existing sockets when polling.
-static SOCKET_PROCESS: RwLock<BTreeMap<SocketHandle, Arc<Process>>> = RwLock::new(BTreeMap::new());
+static SOCKET_PROCESS: RwLock<BTreeMap<SocketHandle, Uuid>> = RwLock::new(BTreeMap::new());
 static DNS_SOCKET: Once<SocketHandle> = Once::new();
 static DHCP_SOCKET: Once<SocketHandle> = Once::new();
 
@@ -91,7 +92,7 @@ pub fn init() {
             let dns_socket = dns::Socket::new(&[], Vec::new());
             let dns_handle = sockets.write().add(dns_socket);
             process_map
-                .try_insert(dns_handle, current_process.clone())
+                .try_insert(dns_handle, current_process.id())
                 .expect("failed to insert socket into socket-process map");
             dns_handle
         });
@@ -102,7 +103,7 @@ pub fn init() {
                 .write()
                 .add(dhcp_socket);
             process_map
-                .try_insert(dhcp_handle, current_process)
+                .try_insert(dhcp_handle, current_process.id())
                 .expect("failed to insert socket into socket-process map");
             dhcp_handle
         });
@@ -112,10 +113,10 @@ pub fn init() {
 fn check_ownership(handle: SocketHandle) {
     // TODO: these panics should probably kill the process that made the call, not the kernel
     let lock = SOCKET_PROCESS.read();
-    let owning_process = lock
+    let owning_process_id = lock
         .get(&handle)
         .expect("process tried accessing non-existent socket");
-    if *owning_process != process_manager().read().current_process() {
+    if *owning_process_id != process_manager().read().current_process().id() {
         panic!("process tried to access socket of a different process");
     }
 }
@@ -205,7 +206,6 @@ pub fn get_ip_addresses(host: Option<&str>) -> Vec<IpAddress> {
 }
 
 pub fn open_udp() -> SocketHandle {
-    let sockets = SOCKETS.get().expect("Socket set not initialized!");
 
     let rx_buffer = udp::PacketBuffer::new(
         vec![udp::PacketMetadata::EMPTY; 44],
@@ -216,30 +216,32 @@ pub fn open_udp() -> SocketHandle {
         vec![0; 65535],
     );
 
-    let handle = sockets.write().add(udp::Socket::new(rx_buffer, tx_buffer));
+    let process = process_manager().read().current_process().id();
+    let mut sockets = SOCKETS.get().expect("Socket set not initialized!").write();
+    let handle = sockets.add(udp::Socket::new(rx_buffer, tx_buffer));
     SOCKET_PROCESS
         .write()
-        .try_insert(handle, process_manager().read().current_process())
+        .try_insert(handle, process)
         .expect("failed to insert socket into socket-process map");
     handle
 }
 
 pub fn open_tcp() -> SocketHandle {
-    let sockets = SOCKETS.get().expect("Socket set not initialized!");
     let rx_buffer = tcp::SocketBuffer::new(vec![0; 65535]);
     let tx_buffer = tcp::SocketBuffer::new(vec![0; 65535]);
 
-    let handle = sockets.write().add(tcp::Socket::new(rx_buffer, tx_buffer));
+    let process = process_manager().read().current_process().id();
+    let mut sockets = SOCKETS.get().expect("Socket set not initialized!").write();
+    let handle = sockets.add(tcp::Socket::new(rx_buffer, tx_buffer));
     SOCKET_PROCESS
         .write()
-        .try_insert(handle, process_manager().read().current_process())
+        .try_insert(handle, process)
         .expect("failed to insert socket into socket-process map");
     handle
 }
 
 pub fn open_icmp() -> SocketHandle {
-    let sockets = SOCKETS.get().expect("Socket set not initialized!");
-    
+
     let rx_buffer = icmp::PacketBuffer::new(
         vec![icmp::PacketMetadata::EMPTY, icmp::PacketMetadata::EMPTY],
         vec![0; 65535],
@@ -249,10 +251,12 @@ pub fn open_icmp() -> SocketHandle {
         vec![0; 65535],
     );
 
-    let handle = sockets.write().add(icmp::Socket::new(rx_buffer, tx_buffer));
+    let process = process_manager().read().current_process().id();
+    let mut sockets = SOCKETS.get().expect("Socket set not initialized!").write();
+    let handle = sockets.add(icmp::Socket::new(rx_buffer, tx_buffer));
     SOCKET_PROCESS
         .write()
-        .try_insert(handle, process_manager().read().current_process())
+        .try_insert(handle, process)
         .expect("failed to insert socket into socket-process map");
     handle
 }
@@ -275,6 +279,8 @@ pub fn close_socket(handle: SocketHandle) {
     } else {
         warn!("Socket {} not found in SocketSet", handle);
     }
+
+    drop(sockets);
 
     // Remove permission for the process
     // The socket remains in the set until poll_sockets() garbage collects it.
@@ -336,10 +342,13 @@ pub fn accept_tcp(handle: SocketHandle) -> Result<(IpEndpoint, SocketHandle), tc
     Ok((client, listen_handle))
 }
 
-pub fn connect_tcp(handle: SocketHandle, host: IpAddress, port: u16) -> Result<IpEndpoint, tcp::ConnectError> {    get_socket_for_current_process!(socket, handle, tcp::Socket);
+pub fn connect_tcp(handle: SocketHandle, host: IpAddress, port: u16) -> Result<IpEndpoint, tcp::ConnectError> {
+    let local_port = pick_port(0);
+
     let mut interfaces = INTERFACES.write();
     let interface = interfaces.get_mut(0).ok_or(tcp::ConnectError::InvalidState)?;
-    let local_port = pick_port(0);
+
+    get_socket_for_current_process!(socket, handle, tcp::Socket);
 
     socket.connect(interface.context(), (host, port), local_port)?;
     Ok(socket.local_endpoint().unwrap())
@@ -356,6 +365,10 @@ pub fn send_tcp(handle: SocketHandle, data: &[u8]) -> Result<usize, tcp::SendErr
         {
             get_socket_for_current_process!(socket, handle, tcp::Socket);
             if socket.can_send() {
+                break;
+            }
+            // we won't be able to send new data on a closed socket
+            if !socket.is_active() {
                 break;
             }
         }
@@ -380,7 +393,11 @@ pub fn receive_tcp(handle: SocketHandle, data: &mut [u8]) -> Result<usize, tcp::
         // this extra block is needed so that we don't block all sockets
         {
             get_socket_for_current_process!(socket, handle, tcp::Socket);
-            if socket.can_recv() {
+            if socket.can_recv() || !socket.may_recv() {
+                break;
+            }
+            // there will be no new data on a closed socket
+            if socket.state() == tcp::State::CloseWait {
                 break;
             }
         }
@@ -501,10 +518,12 @@ fn poll_sockets() -> Option<()> {
         }
     }
 
+    drop(interfaces);
+
     // Remove closed sockets
     let mut sockets_to_remove = Vec::new();
 
-    let socket_map = SOCKET_PROCESS.read();
+    let socket_map = SOCKET_PROCESS.try_read()?;
     let dns_handle = DNS_SOCKET.get().expect("DNS socket does not exist yet");
 
     for (handle, socket) in sockets.iter() {
@@ -516,8 +535,8 @@ fn poll_sockets() -> Option<()> {
         let is_closed = match socket {
             // Only remove TCP sockets that have fully traversed the state machine to the CLOSED state.
             socket::Socket::Tcp(s) => s.state() == tcp::State::Closed,
-            // UDP sockets are stateless so whe can remove them immediately
-            socket::Socket::Udp(_s) => true,
+            // UDP and Icmp sockets are stateless so whe can remove them immediately
+            socket::Socket::Udp(_) | socket::Socket::Icmp(_) => true,
             _ => false,
         };
 
@@ -536,17 +555,27 @@ fn poll_sockets() -> Option<()> {
 }
 
 pub(crate) fn close_sockets_for_process(process: &mut Process) {
-    let mut lock = SOCKET_PROCESS.write();
     let mut sockets = SOCKETS.get().expect("Socket set not initialized!").write();
-    let handles: Vec<_> = lock
+    let mut socket_map = SOCKET_PROCESS.write();
+    // find out which handles belong to the process
+    let handles: Vec<_> = socket_map
         .iter()
-        .filter(|(_handle, proc)| ***proc == *process)
-        .map(|(handle, _proc)| handle)
+        .filter(|(_handle, pid)| **pid == process.id())
+        .map(|(handle, _pid)| handle)
         .copied()
         .collect();
-    for handle in handles {
-        lock.remove(&handle).unwrap();
-        sockets.remove(handle);
+    for (handle, socket) in sockets.iter_mut() {
+        if !handles.contains(&handle) {
+            continue;
+        }
+        info!("closing socket {handle:?} of {process:?}");
+        match socket {
+            socket::Socket::Udp(socket) => socket.close(),
+            socket::Socket::Tcp(socket) => socket.close(),
+            _ => (),
+        }
+        socket_map.remove(&handle).unwrap();
+        // the socket will be removed from the socket set when it has closed
     }
 }
 

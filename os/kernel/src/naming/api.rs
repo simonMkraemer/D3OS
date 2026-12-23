@@ -10,6 +10,7 @@
    ║   - mkdir  create a directory                                           ║
    ║   - touch  create a file                                                ║
    ║   - mkfifo create a named pipe                                          ║
+   ║   - unlink remove a file or named pipe                                  ║
    ╟─────────────────────────────────────────────────────────────────────────╢
    ║ Author: Michael Schoettner, Univ. Duesseldorf, 4.4.2026                 ║
    ╚═════════════════════════════════════════════════════════════════════════╝
@@ -18,6 +19,7 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use d3os::copy_from_slice_sizechecked;
 use log::{info, warn};
 use spin::{Mutex, Once, RwLock};
 
@@ -31,7 +33,9 @@ use super::procfs;
 use naming::shared_types::{OpenOptions, RawDirent, SeekOrigin};
 use syscall::return_vals::Errno;
 use crate::initrd;
+use crate::naming::servicefs;
 use crate::naming::stat::MODE_DIR;
+use crate::process::core_local_storage::scheduler;
 
 // root of naming service
 pub(super) static ROOT: Once<Arc<dyn FileSystem>> = Once::new();
@@ -54,6 +58,12 @@ pub fn init() {
                 Err(_) => panic!("Failed to create proc directory in tmpfs"),
             };
 
+        // create the svc directory
+        let _svc_dir = match tmpfs.root_dir().create_dir("svc", Mode::new(MODE_DIR)) {
+            Ok(svc_dir) => svc_dir,
+            Err(_) => panic!("Failed to create svc directory in tmpfs"),
+        };
+
         for entry in initrd().entries() {
             let res = tmpfs.create_static_file(entry.filename().as_str().unwrap(), entry.data());
             if res.is_err() {
@@ -64,10 +74,15 @@ pub fn init() {
         Arc::new(tmpfs)
     });
 
-    // mount the Path '/proc' to the FileSystem ProcFS
     MOUNTS.call_once(|| {
         let mut mount = MountTable::new();
+
+        // mount the Path '/proc' to the FileSystem ProcFS
         mount.mount("/proc", Arc::new(procfs::ProcFs::new()));
+
+        // mount the Path '/svc' to the FileSystem ServiceFs
+        mount.mount("/svc", Arc::new(servicefs::ServiceFs::new()));
+
         RwLock::new(mount)
     });
 
@@ -90,10 +105,11 @@ pub fn open(path: &str, flags: OpenOptions) -> Result<usize, Errno> {
         }
     }
 
-    // Try to open the object
-    open_objects::open(path, flags).or_else(|e| {
+    // Try to open the object (in the open object table of the calling process)
+    let owner = scheduler().current_pid();
+    open_objects::open(owner, path, flags).or_else(|e| {
         if flags.contains(OpenOptions::CREATE) && e != Errno::EEXIST {
-            touch(path).and_then(|_| open_objects::open(path, flags))
+            touch(path).and_then(|_| open_objects::open(owner, path, flags))
         } else {
             Err(e)
         }
@@ -103,25 +119,42 @@ pub fn open(path: &str, flags: OpenOptions) -> Result<usize, Errno> {
 /// Write all bytes from the given `buffer` into the named object referenced by `object_handle`. \
 /// Returns `Ok(number of bytes written)` or `Err`.
 pub fn write(object_handle: usize, buffer: &[u8]) -> Result<usize, Errno> {
-    open_objects::write(object_handle, buffer)
+    open_objects::write(scheduler().current_pid(), object_handle, buffer)
 }
 
 /// Read from the named object referenced by `object_handle` into the given `buffer`. \
 /// Returns `Ok(number of bytes read)` or `Err`.
 pub fn read(object_handle: usize, buffer: &mut [u8]) -> Result<usize, Errno> {
-    open_objects::read(object_handle, buffer)
+    open_objects::read(scheduler().current_pid(), object_handle, buffer)
 }
 
 /// Move the object pointer for the named object referenced by `object_handle` to the specified `offset` from the `origin`. \
 /// Returns `Ok(nr of bytes seeked)` or `Err`.
 pub fn seek(object_handle: usize, offset: isize, origin: SeekOrigin) -> Result<usize, Errno> {
-    open_objects::seek(object_handle, offset, origin)
+    open_objects::seek(scheduler().current_pid(), object_handle, offset, origin)
 }
 
 /// Close the named object referenced by `object_handle`.
 /// Returns `Ok(0)` or `Err(errno)`
 pub fn close(object_handle: usize) -> Result<usize, Errno> {
-    open_objects::close(object_handle)
+    open_objects::close(scheduler().current_pid(), object_handle)
+}
+
+/// Reclaim every open naming handle owned by the process `pid`, restoring pipe
+/// endpoint counts. Called from the process exit/kill path. Returns the number
+/// of handles reclaimed.
+pub fn close_handles_for_process(pid: uuid::Uuid) -> usize {
+    open_objects::close_all_for_process(pid)
+}
+
+/// Delete the named object referenced by `object_handle`.
+pub fn delete(object_handle: usize) -> Result<usize, Errno> {
+    open_objects::delete(scheduler().current_pid(), object_handle)
+}
+
+/// List named objects in the provided directory.
+pub fn list_dir(dir_handle: usize) -> Result<Vec<(super::traits::NamedObject, String)>, Errno> {
+    open_objects::list_dir(scheduler().current_pid(), dir_handle)
 }
 
 /// Create a directory for the given `path`. \
@@ -185,11 +218,32 @@ pub fn touch(path: &str) -> Result<usize, Errno> {
 
     match result {
         Ok(_) => Ok(0), // Successfully created the file
-        Err(_) => {
-            // Handle the error here (e.g., logging or returning the error code)
-            Err(Errno::ENOTDIR)
-        }
+        Err(Errno::EEXIST) => Ok(0),  // this is ok for touch
+        Err(e) => Err(e),
     }
+}
+
+/// Remove the file or named pipe referenced by the absolute `path`. 
+/// Returns `Ok(0)` or `Err(errno)`
+pub fn unlink(path: &str) -> Result<usize, Errno> {
+    if !path.starts_with('/') || path == "/" {
+        return Err(Errno::EINVAL);
+    }
+
+    // Split into parent directory and the name of the entry to remove
+    let (parent_dir, name) = match path.rsplit_once('/') {
+        Some(("", name)) => ("/".to_string(), name),
+        Some((parent, name)) => (parent.to_string(), name),
+        None => return Err(Errno::EINVAL),
+    };
+
+    // A trailing '/' (e.g. "/tmp/foo/") names a directory, not a file
+    if name.is_empty() {
+        return Err(Errno::EISDIR);
+    }
+
+    lookup::lookup_dir(&parent_dir)?.unlink(name)?;
+    Ok(0)
 }
 
 /// Read next directory entry of directory referenced by `dir_handle` \
@@ -198,7 +252,7 @@ pub fn touch(path: &str) -> Result<usize, Errno> {
 ///   `Ok(0)` no more entries in the directory \
 ///   `Err`   error code
 pub fn readdir(dir_handle: usize, dentry: Option<&mut RawDirent>) -> Result<usize, Errno> {
-    let res = open_objects::readdir(dir_handle);
+    let res = open_objects::readdir(scheduler().current_pid(), dir_handle);
     match res {
         Ok(dir_entry) => {
             match dir_entry {
@@ -207,8 +261,7 @@ pub fn readdir(dir_handle: usize, dentry: Option<&mut RawDirent>) -> Result<usiz
                     let mut de: RawDirent = RawDirent::new();
                     de.d_type = dir_entry_data.file_type as usize;
                     let name_bytes: &[u8] = dir_entry_data.name.as_bytes();
-                    let len = name_bytes.len().min(255); // Avoid overflow
-                    de.d_name[..len].copy_from_slice(&name_bytes[..len]);
+                    copy_from_slice_sizechecked!(de.d_name, name_bytes, 255);
 
                     // Write the Dirent structure to the provided dentry pointer
                     if let Some(dentry) = dentry {

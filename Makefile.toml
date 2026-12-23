@@ -13,9 +13,9 @@ TOWBOOTCTL = "${TOWBOOT_DIRECTORY}/target/debug/towbootctl"
 TAR = { source = "${CARGO_MAKE_RUST_TARGET_OS}", default_value = "tar", mapping = { "macos" = "gtar" } }
 LINKER = { source = "${CARGO_MAKE_RUST_TARGET_OS}", default_value = "ld", mapping = { "macos" = "x86_64-elf-ld" } }
 QEMU_AUDIO_DEVICE = { source = "${CARGO_MAKE_RUST_TARGET_OS}", default_value = "pa", mapping = { "macos" = "coreaudio" } }
-QEMU_DISPLAY = { source = "${CARGO_MAKE_RUST_TARGET_OS}", default_value = "gtk,gl=on,zoom-to-fit=off", mapping = { "macos" = "cocoa" } }
+QEMU_DISPLAY = { source = "${CARGO_MAKE_RUST_TARGET_OS}", default_value = "gtk,gl=on,zoom-to-fit=on", mapping = { "macos" = "cocoa" } }
 QEMU_VIRTIO_DEVICE = { source = "${CARGO_MAKE_RUST_TARGET_OS}", default_value = "virtio-vga-gl", mapping = { "macos" = "virtio-vga" } }
-RUSTFLAGS="--cfg getrandom_backend=\"rdrand\""
+NUM_CPU_CORES=4
 
 #VIRGL_DEBUG = "all"
 #GALLIUM_DEBUG = "trace"
@@ -35,7 +35,7 @@ args = [
     "-machine", "q35,nvdimm=on,pcspk-audiodev=audio0",
     "-m", "512M,slots=2,maxmem=1G",
     "-cpu", "Haswell,fsgsbase",
-    "-smp", "4", # 4 CPUs
+    "-smp", "${NUM_CPU_CORES}", # 4 CPUs
     "-bios", "RELEASEX64_OVMF.fd",
     "-boot", "d",
     "-vga", "none",
@@ -129,7 +129,7 @@ args = [
     "-machine", "q35,nvdimm=on,pcspk-audiodev=audio0",
     "-m", "512M,slots=2,maxmem=1G",
     "-cpu", "Haswell",
-    "-smp", "4", # 4 CPUs
+    "-smp", "${NUM_CPU_CORES}", # 4 CPUs
     "-bios", "${WSL_BIOS_PATH}",
     "-boot", "d",
     "-vga", "std",
@@ -168,7 +168,7 @@ args = [
     "-machine", "q35,nvdimm=on,pcspk-audiodev=audio0",
     "-m", "512M,slots=2,maxmem=1G",
     "-cpu", "Haswell",
-    "-smp", "4", # 4 CPUs
+    "-smp", "${NUM_CPU_CORES}", # 4 CPUs
     "-bios", "RELEASEX64_OVMF.fd",
     "-boot", "c",
     "-vga", "none",
@@ -223,6 +223,7 @@ args = [ "-ex", "break start", "-ex", "target remote 127.0.0.1:1234", "-ex", "co
 [tasks.ovmf]
 command = "wget"
 args = [ "-N", "${OVMF_URL}" ]
+condition = { files_not_exist = [ "RELEASEX64_OVMF.fd" ] }
 
 [tasks.test]
 command = "cargo"
@@ -231,6 +232,7 @@ args = [ "test" ]
 # Build tasks
 
 [tasks.link-members]
+env = { RUSTFLAGS="--cfg getrandom_backend=\"rdrand\"" }
 run_task = { name = "link", fork = true }
 dependencies = [ "create-initrd-directory" ]
 env = { KERNEL_ARCH = "x86_64" }
@@ -243,9 +245,11 @@ dependencies = [ "create-initrd-directory" ]
 env = { KERNEL_ARCH = "aarch64" }
 
 [tasks.check-members]
+env = { RUSTFLAGS="--cfg getrandom_backend=\"rdrand\"" }
 run_task = { name = "check", fork = true }
 
 [tasks.clippy-members]
+env = { RUSTFLAGS="--cfg getrandom_backend=\"rdrand\"" }
 run_task = { name = "clippy", fork = true }
 
 [tasks.create-initrd-directory]
